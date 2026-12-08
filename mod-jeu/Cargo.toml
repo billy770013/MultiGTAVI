@@ -1,0 +1,32 @@
+[package]
+name = "larp-modmenu"
+version = "0.1.0"
+edition = "2024"
+description = "Le mod menu de GTA 6 pour Gimzzy-Larp, charge par larp comme bin\\mfg\\MFGUnlocker.dll"
+
+# larp charge le fichier sous ce nom precis : le binaire doit donc
+# s'appeler MFGUnlocker.dll, pas larp_modmenu.dll.
+[lib]
+name = "MFGUnlocker"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_LibraryLoader",
+]
+
+[profile.release]
+opt-level = 2

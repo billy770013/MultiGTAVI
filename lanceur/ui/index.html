@@ -1,0 +1,676 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>BillyLanceur</title>
+<style>
+/* Les couleurs de GTA VI : le rose du logo qui vire a l'orange, posés
+   sur un violet de nuit. Rien d'autre n'entre dans la palette. */
+:root {
+  --rose:   #ff2e6e;
+  --orange: #ff8a3d;
+  --soleil: #ffc24b;
+  --nuit:   #160a26;
+  --nuit2:  #1f0f33;
+  --carte:  #251340;
+  --clair:  #f6eafb;
+  --doux:   #b9a3ce;
+  --eteint: #6e6480;
+  --feu: linear-gradient(100deg, var(--rose), var(--orange) 55%, var(--soleil));
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body { height: 100%; }
+
+body {
+  background: var(--nuit);
+  color: var(--clair);
+  font: 15px/1.5 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Deux halos qui respirent derriere tout : c'est ce qui empeche le fond
+   d'etre une tache plate. */
+body::before, body::after {
+  content: "";
+  position: fixed;
+  border-radius: 50%;
+  filter: blur(90px);
+  pointer-events: none;
+  z-index: 0;
+}
+body::before {
+  width: 460px; height: 460px;
+  top: -190px; left: -120px;
+  background: radial-gradient(circle, rgba(255,46,110,.42), transparent 70%);
+  animation: derive 17s ease-in-out infinite alternate;
+}
+body::after {
+  width: 420px; height: 420px;
+  bottom: -200px; right: -110px;
+  background: radial-gradient(circle, rgba(255,138,61,.34), transparent 70%);
+  animation: derive 21s ease-in-out infinite alternate-reverse;
+}
+@keyframes derive {
+  from { transform: translate(0, 0) scale(1); }
+  to   { transform: translate(60px, 40px) scale(1.18); }
+}
+
+#page {
+  position: relative;
+  z-index: 1;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 26px 30px 20px;
+  gap: 18px;
+}
+
+/* ---------------------------------------------------------- l'en-tete */
+
+header { display: flex; align-items: flex-end; justify-content: space-between; }
+
+h1 {
+  font-size: 30px;
+  font-weight: 800;
+  letter-spacing: -.5px;
+  background: var(--feu);
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: defile 9s linear infinite;
+}
+@keyframes defile { to { background-position: 220% 0; } }
+
+h1 + p { color: var(--doux); font-size: 12.5px; letter-spacing: 2.2px; text-transform: uppercase; }
+
+/* Les pastilles d'etat, en haut a droite. */
+#etats { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+
+.pastille {
+  display: flex; align-items: center; gap: 7px;
+  padding: 6px 12px 6px 10px;
+  border-radius: 999px;
+  background: rgba(255,255,255,.045);
+  border: 1px solid rgba(255,255,255,.08);
+  font-size: 11.5px; letter-spacing: 1.1px; text-transform: uppercase;
+  color: var(--eteint);
+  transition: color .25s, border-color .25s, background .25s;
+}
+.pastille i {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--eteint);
+  transition: background .25s, box-shadow .25s;
+}
+.pastille.on { color: var(--clair); border-color: rgba(255,138,61,.42); background: rgba(255,138,61,.10); }
+.pastille.on i { background: var(--orange); box-shadow: 0 0 0 4px rgba(255,138,61,.18); animation: souffle 2.4s ease-in-out infinite; }
+@keyframes souffle { 50% { box-shadow: 0 0 0 7px rgba(255,138,61,.05); } }
+
+/* ------------------------------------------------------------ le corps */
+
+#grille { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+
+.tuile {
+  position: relative;
+  padding: 18px 20px;
+  border-radius: 16px;
+  background: linear-gradient(160deg, var(--carte), var(--nuit2));
+  border: 1px solid rgba(255,255,255,.07);
+  overflow: hidden;
+  cursor: pointer;
+  transition: transform .18s cubic-bezier(.2,.9,.3,1.3), border-color .2s;
+}
+.tuile:hover { transform: translateY(-3px); border-color: rgba(255,46,110,.4); }
+.tuile:active { transform: translateY(-1px) scale(.995); }
+
+/* Le trait de couleur a gauche : la signature GTA VI sur chaque carte. */
+.tuile::before {
+  content: "";
+  position: absolute; inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--feu);
+  background-size: 100% 220%;
+  animation: glisse 7s linear infinite;
+  opacity: .85;
+}
+@keyframes glisse { to { background-position: 0 220%; } }
+
+.tuile h2 { font-size: 16.5px; font-weight: 700; letter-spacing: .2px; }
+.tuile p  { font-size: 12.5px; color: var(--doux); margin-top: 3px; }
+
+.tuile.maitresse { grid-column: 1 / -1; padding: 22px 24px; }
+.tuile.maitresse h2 { font-size: 22px; }
+.tuile.maitresse::after {
+  content: "";
+  position: absolute; inset: 0;
+  background: var(--feu);
+  opacity: .11;
+  pointer-events: none;
+}
+
+/* ------------------------------------------------------------ le salon */
+
+#salon {
+  padding: 18px 20px;
+  border-radius: 16px;
+  background: linear-gradient(160deg, var(--carte), var(--nuit2));
+  border: 1px solid rgba(255,255,255,.07);
+  display: flex; flex-direction: column; gap: 12px;
+  flex: 1; min-height: 0;
+}
+
+#salon .tete { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#salon h2 { font-size: 15px; letter-spacing: 1.6px; text-transform: uppercase; color: var(--doux); }
+
+.champs { display: flex; gap: 10px; }
+
+input {
+  flex: 1;
+  padding: 10px 13px;
+  border-radius: 10px;
+  border: 1px solid rgba(255,255,255,.10);
+  background: rgba(0,0,0,.28);
+  color: var(--clair);
+  font: inherit;
+  outline: none;
+  transition: border-color .2s, background .2s;
+}
+input:focus { border-color: rgba(255,46,110,.55); background: rgba(0,0,0,.4); }
+input::placeholder { color: var(--eteint); }
+
+button {
+  padding: 10px 20px;
+  border: 0;
+  border-radius: 10px;
+  font: inherit; font-weight: 650;
+  color: #1b0a14;
+  background: var(--feu);
+  background-size: 180% 100%;
+  cursor: pointer;
+  transition: filter .18s, transform .14s;
+}
+button:hover { filter: brightness(1.1); }
+button:active { transform: scale(.97); }
+button.calme {
+  background: rgba(255,255,255,.07);
+  color: var(--clair);
+  border: 1px solid rgba(255,255,255,.12);
+}
+
+#joueurs { display: flex; flex-wrap: wrap; gap: 8px; overflow: auto; }
+
+.joueur {
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(255,255,255,.055);
+  border: 1px solid rgba(255,255,255,.09);
+  font-size: 13px;
+}
+.joueur.parle { border-color: rgba(255,194,75,.6); box-shadow: 0 0 0 3px rgba(255,194,75,.12); }
+
+#vide { color: var(--eteint); font-size: 13px; }
+
+/* --------------------------------------------------------- le micro */
+
+#micro {
+  display: flex; align-items: center; gap: 12px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: rgba(0,0,0,.24);
+  border: 1px solid rgba(255,255,255,.08);
+  cursor: pointer;
+  transition: border-color .25s, background .25s;
+}
+#micro.ouvert { border-color: rgba(255,46,110,.55); background: rgba(255,46,110,.10); }
+
+#rond {
+  width: 34px; height: 34px; border-radius: 50%;
+  background: rgba(255,255,255,.08);
+  display: grid; place-items: center;
+  font-size: 15px;
+  transition: background .25s, box-shadow .25s;
+}
+#micro.ouvert #rond {
+  background: var(--feu);
+  box-shadow: 0 0 0 0 rgba(255,46,110,.5);
+  animation: onde 1.9s ease-out infinite;
+}
+@keyframes onde {
+  70%  { box-shadow: 0 0 0 14px rgba(255,46,110,0); }
+  100% { box-shadow: 0 0 0 0 rgba(255,46,110,0); }
+}
+
+#micro b { font-size: 13.5px; letter-spacing: .4px; }
+#micro small { display: block; color: var(--doux); font-size: 11.5px; }
+
+/* --------------------------------------------------------- le bas */
+
+#fabrique { border-top: 1px solid rgba(255,255,255,.07); padding-top: 14px; }
+#fabrique input[type=number] { flex: 0 0 76px; text-align: center; }
+
+#code-invit {
+  display: flex; align-items: center; gap: 10px;
+  margin-top: 10px; padding: 12px 14px;
+  border-radius: 10px;
+  background: rgba(0,0,0,.34);
+  border: 1px solid rgba(255,194,75,.35);
+}
+#code-invit code {
+  flex: 1;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  color: var(--soleil);
+  word-break: break-all;
+  user-select: text; -webkit-user-select: text;
+}
+
+.ligne-joueur {
+  display: flex; align-items: center; gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(0,0,0,.22);
+  border: 1px solid rgba(255,255,255,.06);
+  margin-bottom: 6px;
+  font-size: 13px;
+  transition: border-color .2s, background .2s;
+}
+.ligne-joueur.parle {
+  border-color: var(--soleil);
+  background: rgba(255,194,75,.1);
+}
+.ligne-joueur b { font-weight: 600; }
+.ligne-joueur em { font-style: normal; opacity: .5; font-weight: 400; }
+.ligne-joueur .point {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: rgba(255,255,255,.22);
+  flex: 0 0 8px;
+}
+.ligne-joueur .point.vif {
+  background: var(--soleil);
+  box-shadow: 0 0 0 3px rgba(255,194,75,.18);
+}
+.ligne-joueur .etat { opacity: .55; }
+.ligne-joueur .loin { margin-left: auto; opacity: .75; font-variant-numeric: tabular-nums; }
+.ligne-joueur .micro-ligne {
+  margin-left: auto; color: var(--soleil); font-size: 11px;
+  text-transform: uppercase; letter-spacing: .08em;
+}
+.ligne-joueur .loin + .micro-ligne { margin-left: 10px; }
+
+#annonces {
+  position: fixed; right: 18px; bottom: 18px;
+  display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+  z-index: 40; pointer-events: none;
+}
+.annonce {
+  max-width: 360px;
+  padding: 11px 15px;
+  border-radius: 12px;
+  font-size: 13px; line-height: 1.35;
+  color: #f6eafb;
+  background: rgba(32, 14, 48, .94);
+  border: 1px solid rgba(255,255,255,.12);
+  border-left: 3px solid var(--rose);
+  box-shadow: 0 14px 34px rgba(0,0,0,.5);
+  animation: entre .32s cubic-bezier(.2,.9,.3,1.2) both;
+}
+.annonce.part { animation: sort .35s ease forwards; }
+.annonce.bonne  { border-left-color: var(--soleil); }
+.annonce.souci  { border-left-color: #ff4d6a; }
+.annonce.neutre { border-left-color: rgba(255,255,255,.35); }
+
+@keyframes entre { from { opacity: 0; transform: translateX(26px) scale(.97); } }
+@keyframes sort  { to   { opacity: 0; transform: translateX(26px); height: 0; margin: 0; padding: 0; border-width: 0; } }
+
+#b-maj { padding: 6px 14px; font-size: 12px; }
+/* Quand il y a vraiment mieux, le bouton se fait voir. */
+#b-maj.neuf {
+  background: var(--feu);
+  color: #180a22;
+  border-color: transparent;
+  animation: respire 2.4s ease-in-out infinite;
+}
+@keyframes respire { 50% { filter: brightness(1.18); } }
+
+#version { opacity: .6; }
+
+#souci {
+  min-height: 18px;
+  font-size: 12.5px;
+  color: var(--soleil);
+  opacity: .9;
+}
+
+/* ============================================================ MOTION
+   Billy, 07/12 : « magnifique, sensation excellente ». Franc mais propre.
+   L'entree et le survol passent par une classe que le JS retire une fois
+   finie, pour ne jamais bloquer le transform du survol. */
+
+/* 1. L'ENTREE : chaque bloc surgit du bas avec du ressort, l'un apres
+   l'autre. Visible, cette fois. */
+.surgit { animation: surgit .62s cubic-bezier(.16,.84,.3,1.12) both; }
+@keyframes surgit {
+  from { opacity: 0; transform: translateY(34px) scale(.965); filter: blur(6px); }
+  60%  { filter: blur(0); }
+  to   { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
+}
+
+/* 2. LE REFLET de la grande tuile : une vraie bande de lumiere qui
+   traverse, bien visible, toutes les 6 s. */
+.tuile.maitresse::after {
+  background:
+    linear-gradient(108deg, transparent 40%, rgba(255,255,255,.28) 49%,
+                    rgba(255,220,170,.33) 50%, transparent 60%),
+    var(--feu);
+  background-size: 230% 100%, 100% 100%;
+  background-position: 200% 0, 0 0;
+  opacity: .22;
+  animation: reflet 6s cubic-bezier(.5,0,.3,1) infinite;
+}
+@keyframes reflet {
+  0%, 30%  { background-position: 200% 0, 0 0; }
+  70%,100% { background-position: -80% 0, 0 0; }
+}
+.tuile.maitresse:hover::after { opacity: .32; }
+
+/* La grande tuile respire : sa bordure s'allume doucement, en continu. */
+.tuile.maitresse {
+  box-shadow: 0 0 0 1px rgba(255,46,110,.12), 0 18px 40px -24px rgba(255,46,110,.5);
+  animation: respire-carte 5.5s ease-in-out infinite;
+}
+@keyframes respire-carte {
+  50% { box-shadow: 0 0 0 1px rgba(255,138,61,.4), 0 24px 52px -22px rgba(255,46,110,.7); }
+}
+
+/* 3. SURVOL et APPUI : nets et tactiles. */
+.tuile { transition: transform .22s cubic-bezier(.16,.84,.3,1.2),
+                     border-color .25s, box-shadow .3s; }
+.tuile:not(.maitresse):hover { transform: translateY(-4px);
+  box-shadow: 0 16px 38px -16px rgba(255,46,110,.55); }
+.tuile.maitresse:hover { transform: translateY(-3px) scale(1.006); }
+.tuile:active { transform: translateY(2px) scale(.98); transition-duration: .08s; }
+
+button { transition: transform .14s cubic-bezier(.16,.84,.3,1.4),
+                     background .25s, box-shadow .25s, filter .2s; }
+button:not(.calme):hover { filter: brightness(1.1);
+  box-shadow: 0 10px 26px -10px rgba(255,138,61,.7); transform: translateY(-1px); }
+button:active { transform: scale(.93); transition-duration: .07s; }
+
+/* Les pastilles d'etat : flash doux quand elles s'allument. */
+.pastille.on i { animation: souffle 2.4s ease-in-out infinite, allume .55s ease; }
+@keyframes allume { from { box-shadow: 0 0 0 11px rgba(255,138,61,.4); } }
+
+</style>
+</head>
+<body>
+<div id="page">
+
+  <header>
+    <div>
+      <h1>BillyLanceur</h1>
+      <p>GTA VI &middot; CNF-Larp &middot; <span id="version"></span></p>
+    </div>
+    <div id="etats">
+      <div class="pastille" id="p-jeu"><i></i>Jeu</div>
+      <div class="pastille" id="p-cheat"><i></i>BillyCheat</div>
+      <div class="pastille" id="p-salon"><i></i>Salon</div>
+      <div class="pastille" id="p-mod"><i></i>Mod relié</div>
+      <button id="b-maj" class="calme" onclick="env('maj')" title="Télécharger et installer la dernière version">Mise à jour</button>
+    </div>
+  </header>
+
+  <div id="grille">
+    <div class="tuile maitresse" onclick="env('jeu')">
+      <h2>Lancer le jeu</h2>
+      <p>Ouvre GTA&nbsp;VI et le relie au salon. C'est d'ici qu'il doit partir&nbsp;: lui seul reçoit le pont.</p>
+    </div>
+    <div class="tuile admin" onclick="env('billycheat')">
+      <h2>BillyCheat</h2>
+      <p>Le mod menu&nbsp;: argent, véhicules, personnages, garde-robe.</p>
+    </div>
+    <div class="tuile admin" onclick="env('agent')">
+      <h2>Agent mémoire</h2>
+      <p>Laisse Claude lire la mémoire du jeu depuis le VPS.</p>
+    </div>
+  </div>
+
+  <!-- Le fichier qui démarre le jeu. Chacun le sien : un .cmd, un .bat,
+       un .exe — le lanceur ouvre ce qu'on lui désigne. -->
+  <div class="champs client" id="champs-jeu">
+    <input id="fichier" placeholder="le fichier qui lance ton jeu (play.cmd, un .bat, un .exe…)">
+    <button class="calme" onclick="poserFichier()">Choisir</button>
+  </div>
+
+  <div id="salon">
+    <div class="tete">
+      <h2>Salon privé</h2>
+      <div id="boutons">
+        <button id="b-entrer" onclick="entrer()">Rejoindre</button>
+      <button id="b-oublier" class="calme client" onclick="oublier()" title="Oublier cette invitation pour en coller une autre">Changer d'invitation</button>
+        <button id="b-sortir" class="calme" onclick="env('sortir')" style="display:none">Quitter</button>
+      </div>
+    </div>
+
+    <div class="champs client" id="champs-invitation">
+      <input id="invitation" placeholder="colle ici l'invitation que Billy t'a envoyée (BMJ1-…)">
+      <button class="calme" onclick="poserInvitation()">Valider</button>
+    </div>
+
+    <div class="champs" id="champs">
+      <input id="pseudo" placeholder="choisis ton pseudo" maxlength="24" autofocus>
+    </div>
+
+    <div id="joueurs"><span id="vide">Personne d'autre pour l'instant.</span></div>
+
+    <div class="admin" id="fabrique">
+      <div class="tete">
+        <h2>Inviter quelqu'un</h2>
+      </div>
+      <div class="champs">
+        <input id="pour" placeholder="pour qui ? (son prénom)" maxlength="40">
+        <input id="heures" type="number" value="48" min="1" max="168" title="heures">
+        <input id="usages" type="number" value="1" min="1" max="10" title="entrées">
+        <button onclick="inviter()">Créer</button>
+      </div>
+      <div id="code-invit" style="display:none">
+        <code id="code-texte"></code>
+        <button class="calme" onclick="copier()">Copier</button>
+      </div>
+    </div>
+
+    <div id="micro" onclick="env('micro')">
+      <div id="rond">🎙</div>
+      <div>
+        <b id="micro-titre">Micro fermé</b>
+        <small>Appuie sur <b>N</b> pendant le jeu pour l'ouvrir ou le fermer.</small>
+      </div>
+    </div>
+  </div>
+
+  <div id="souci"></div>
+
+  <!-- Les annonces : elles arrivent par la droite, restent six secondes,
+       puis s'en vont. Billy voulait les VOIR. -->
+  <div id="annonces"></div>
+</div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+
+/// Envoie un ordre au programme. Le format est volontairement minuscule :
+/// c'est le même que BillyCheat.
+/// Un pseudo vient d'ailleurs : il ne doit jamais devenir du HTML.
+function echappe(t) {
+  const d = document.createElement('div');
+  d.textContent = t;
+  return d.innerHTML;
+}
+
+function env(quoi, extra) {
+  window.ipc.postMessage(JSON.stringify(Object.assign({ quoi }, extra || {})));
+}
+
+function entrer() {
+  env('entrer', { pseudo: $('#pseudo').value.trim() });
+}
+
+/// La dernière annonce déjà affichée : l'état nous revient dix fois par
+/// seconde, on ne remontre pas ce qui est déjà passé.
+let derniereAnnonce = 0;
+
+function montrerAnnonces(liste) {
+  for (const a of liste) {
+    if (a.n <= derniereAnnonce) continue;
+    derniereAnnonce = a.n;
+
+    const d = document.createElement('div');
+    d.className = 'annonce ' + a.ton;
+    d.textContent = a.texte;
+    $('#annonces').appendChild(d);
+
+    setTimeout(() => {
+      d.classList.add('part');
+      setTimeout(() => d.remove(), 400);
+    }, 6000);
+  }
+}
+
+/// Vrai une seule fois : on ne réécrit pas un champ pendant qu'il le tape.
+let premierPassage = true;
+
+/// Une invitation porte l'adresse ET le droit d'entrer : l'ami n'a que ça
+/// à coller, il ne voit jamais le serveur ni le code du salon.
+function poserInvitation() {
+  env('invitation', { invitation: $('#invitation').value.trim() });
+}
+$('#invitation').addEventListener('keydown', (e) => { if (e.key === 'Enter') poserInvitation(); });
+
+/// L'ami veut repartir de zéro : on quitte le salon et on efface
+/// l'invitation gardée, pour qu'il puisse en coller une neuve.
+function oublier() {
+  env('oublier');
+  $('#invitation').value = '';
+}
+
+function poserFichier() {
+  env('jeu-fichier', { chemin: $('#fichier').value.trim() });
+}
+$('#fichier').addEventListener('keydown', (e) => { if (e.key === 'Enter') poserFichier(); });
+
+function inviter() {
+  env('inviter', {
+    pour: $('#pour').value.trim() || 'un ami',
+    heures: $('#heures').value,
+    usages: $('#usages').value,
+  });
+}
+
+function copier() {
+  const t = $('#code-texte').textContent;
+  navigator.clipboard.writeText(t).then(
+    () => { $('#souci').textContent = 'invitation copiée — envoie-la en privé'; },
+    () => { $('#souci').textContent = 'copie impossible : sélectionne le texte à la main'; }
+  );
+}
+
+$('#pseudo').addEventListener('keydown', (e) => { if (e.key === 'Enter') entrer(); });
+
+function pastille(id, actif) { $(id).classList.toggle('on', !!actif); }
+
+/// Le programme nous donne tout l'état, dix fois par seconde.
+window.majEtat = (e) => {
+  pastille('#p-jeu', e.jeu);
+  pastille('#p-cheat', e.cheat);
+  pastille('#p-salon', e.connecte);
+  pastille('#p-mod', e.agent);
+
+  $('#b-entrer').style.display = e.connecte ? 'none' : '';
+  $('#b-sortir').style.display = e.connecte ? '' : 'none';
+  // Ce que Billy voit et ce que ses amis voient ne sont pas la même page.
+  document.querySelectorAll('.admin').forEach((x) => { x.style.display = e.admin ? '' : 'none'; });
+  document.querySelectorAll('.client').forEach((x) => { x.style.display = e.admin ? 'none' : ''; });
+
+  if (premierPassage) {
+    premierPassage = false;
+    if (e.fichier) $('#fichier').value = e.fichier;
+    if (e.invite) $('#invitation').value = e.invite;
+    // Vide au premier lancement : chacun met le sien.
+    $('#pseudo').value = e.pseudo || '';
+  }
+
+  // Un ami ne peut rejoindre qu'une fois son invitation validée.
+  const pret = e.admin || !!e.adresse;
+  $('#champs-invitation').style.display = (e.connecte || e.admin || pret) ? 'none' : '';
+  // Le bouton ne sert qu'à l'ami, et seulement s'il a déjà une invitation.
+  $('#b-oublier').style.display = (e.admin || !pret) ? 'none' : '';
+  $('#champs').style.display = (e.connecte || !pret) ? 'none' : '';
+  $('#b-entrer').style.display = (e.connecte || !pret) ? 'none' : '';
+
+  montrerAnnonces(e.annonces || []);
+
+  $('#version').textContent = 'v' + (e.version || '?');
+  $('#b-maj').classList.toggle('neuf', !!e.maj);
+  if (e.maj) $('#b-maj').title = e.maj;
+
+  if (e.invitation) {
+    $('#code-invit').style.display = '';
+    $('#code-texte').textContent = e.invitation;
+  }
+
+  // Billy, le 07/12 : « je veux voir les personnes connectées au
+  // serveur ». Une vraie liste, une ligne par joueur : son nom, s'il
+  // est en jeu ou encore dans la fenêtre, à quelle distance il est de
+  // moi, et s'il est en train de parler.
+  const liste = $('#joueurs');
+  if (!e.connecte) {
+    liste.innerHTML = '<span id="vide">Tu n\'es pas dans le salon.</span>';
+  } else {
+    liste.innerHTML = (e.joueurs || [])
+      .map((j) => {
+        const etat = j.enjeu
+          ? (j.voiture ? 'en voiture' : 'en jeu')
+          : 'dans le lanceur';
+        const loin = j.loin >= 0
+          ? (j.loin < 1000 ? j.loin + ' m' : (j.loin / 1000).toFixed(1) + ' km')
+          : '';
+        return '<div class="ligne-joueur' + (j.parle ? ' parle' : '') + '">'
+          + '<i class="point' + (j.enjeu ? ' vif' : '') + '"></i>'
+          + '<b>' + echappe(j.nom) + (j.moi ? ' <em>(toi)</em>' : '') + '</b>'
+          + '<span class="etat">' + etat + '</span>'
+          + (loin ? '<span class="loin">' + loin + '</span>' : '')
+          + (j.parle ? '<span class="micro-ligne">parle</span>' : '')
+          + '</div>';
+      })
+      .join('') || '<span id="vide">Tu es seul dans le salon.</span>';
+  }
+
+  $('#micro').classList.toggle('ouvert', e.micro);
+  $('#micro-titre').textContent = e.micro ? 'Micro ouvert' : 'Micro fermé';
+
+  $('#souci').textContent = e.souci || '';
+};
+
+// --- L'entree animee. On pose .surgit sur chaque bloc avec un petit
+//     decalage, et on la retire des qu'elle a fini : ainsi le survol
+//     reprend la main sur le transform. (Billy, 07/12)
+(function entree() {
+  const blocs = ['header', '.tuile.maitresse', '#grille .admin:nth-of-type(2)',
+                 '#grille .admin:nth-of-type(3)', '#champs-jeu', '#salon', '#souci'];
+  blocs.forEach((sel, i) => {
+    const el = document.querySelector(sel);
+    if (!el) return;
+    el.style.animationDelay = (0.05 + i * 0.075) + 's';
+    el.classList.add('surgit');
+    el.addEventListener('animationend', () => {
+      el.classList.remove('surgit');
+      el.style.animationDelay = '';
+    }, { once: true });
+  });
+})();
+</script>
+</body>
+</html>

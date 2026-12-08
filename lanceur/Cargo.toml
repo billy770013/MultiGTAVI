@@ -1,0 +1,32 @@
+[package]
+name = "billylanceur"
+version = "1.7.1"
+edition = "2021"
+description = "BillyLanceur — le jeu, le salon, BillyCheat et l'agent, dans une seule fenetre."
+
+[[bin]]
+name = "BillyLanceur"
+path = "src/main.rs"
+
+[dependencies]
+wry = "0.47"
+tao = "0.30"
+serde_json = "1"
+ureq = { version = "2", features = ["tls", "json"] }
+cpal = "0.15"
+base64 = "0.22"
+sha2 = "0.10"
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = 2
+strip = true
