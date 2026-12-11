@@ -45,9 +45,17 @@ pub fn fichier_jeu() -> String {
     if !choisi.is_empty() && std::path::Path::new(&choisi).exists() {
         return choisi;
     }
-    let play = crate::lancer::dossier_jeu().join("play.cmd");
-    if play.exists() {
-        return play.display().to_string();
+    // Chaque portage nomme son lanceur autrement : CNF-Larp a `play.cmd`,
+    // LarpCity n'a que `series-x.cmd` et `series-s.cmd` (09/12/2026).
+    // On essaie dans cet ordre, le premier present gagne.
+    let dossier = crate::lancer::dossier_jeu();
+    // Vodka (11/12/2026) : son lanceur garde les reglages de Billy (Series S,
+    // DLSS, generation d'images) et transmet nos variables au jeu.
+    for nom in ["vodka-launcher.exe", "play.cmd", "series-x.cmd", "series-s.cmd"] {
+        let c = dossier.join(nom);
+        if c.exists() {
+            return c.display().to_string();
+        }
     }
     String::new()
 }

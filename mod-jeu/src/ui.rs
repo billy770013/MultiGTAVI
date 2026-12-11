@@ -188,6 +188,18 @@ pub const FLAG_BALLES: u64 = 1 << 6;
 pub const FLAG_PAS_CHUTE: u64 = 1 << 7;
 pub const FLAG_MUNITIONS: u64 = 1 << 8;
 pub const FLAG_VOITURE_SOLIDE: u64 = 1 << 9;
+/// Le combat entre joueurs : le corps du joueur distant devient un ennemi
+/// vulnerable et arme. Demande par Billy le 08/12/2026.
+pub const FLAG_PVP: u64 = 1 << 10;
+/// 10/12 super-pouvoirs et voiture de rêve (Billy) — testés à chaque image dans pouvoirs_suite.
+pub const FLAG_SUPER_SAUT: u64 = 1 << 11;
+pub const FLAG_BALLES_EXPLOSIVES: u64 = 1 << 12;
+pub const FLAG_BALLES_FEU: u64 = 1 << 13;
+pub const FLAG_ANTI_TONNEAU: u64 = 1 << 14;
+/// 10/12 canon à voitures : la voiture sur laquelle on tire est projetée au loin.
+pub const FLAG_CANON_VOITURES: u64 = 1 << 15;
+/// 10/12 boost de la voiture en appuyant sur L3 (au lieu du bouton COUP DE BOOST).
+pub const FLAG_BOOST_L3: u64 = 1 << 16;
 
 /// L'ordre à exécuter une fois (voir les `ACT_*`), avec son argument. Le côté
 /// jeu le remet à 0 dès qu'il l'a fait, et dit dans `MODMENU_LAST_OK` si la
@@ -233,6 +245,8 @@ pub const MANETTE_HAUT: u64 = 1 << 50;
 pub const MANETTE_BAS: u64 = 1 << 51;
 pub const MANETTE_L1: u64 = 1 << 52;
 pub const MANETTE_R1: u64 = 1 << 53;
+/// L3 de la DualSense (11/12, boost L3 : la PS5 ne passe pas par XInput).
+pub const MANETTE_L3: u64 = 1 << 54;
 pub static MODMENU_LAST_OK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -426,6 +440,36 @@ pub const ACT_GARDEROBE_LIRE: u32 = 50;
 pub const ACT_GARDEROBE_PORTER: u32 = 51;
 /// **Retirer** une piece deja publiee.
 pub const ACT_GARDEROBE_RETIRER: u32 = 52;
+/// **Changer un habit par la tenue** (10/12/2026, la methode qui a remis
+/// les lunettes de Billy) : l'argument est `nouveau | ancien << 32`, ancien
+/// 0 = on ajoute seulement. Voir `tenue_changer` dans modmenu.rs.
+pub const ACT_HABIT_CHANGER: u32 = 53;
+/// **Enlever un accessoire** (l'argument est son code). JAMAIS un bas :
+/// une tenue sans pantalon fait planter le jeu (10/12).
+pub const ACT_HABIT_ENLEVER: u32 = 54;
+/// **Lire ce que le perso porte** et le publier dans `TENUE_PORTEE`.
+pub const ACT_TENUE_LIRE: u32 = 55;
+/// 10/12 : vitesse du vol libre, arg = 1..20 (Billy veut pouvoir la régler).
+pub const ACT_NOCLIP_VITESSE: u32 = 56;
+/// 10/12 : garder un perso à la place de Jason/Lucia. arg = indice PEDS + 1, 0 = arrêter.
+pub const ACT_PERSO_PERMANENT: u32 = 57;
+/// 10/12 : redevenir le vrai héros de l'histoire (Jason/Lucia gardé caché sous terre).
+pub const ACT_REDEVENIR: u32 = 58;
+/// 10/12 : faire apparaître un perso. arg = indice PEDS | mode << 16 (0 passant, 1 garde du corps, 2 ennemi).
+pub const ACT_FAIRE_APPARAITRE: u32 = 59;
+/// 10/12 : téléport à des coordonnées, AVEC la voiture si on est dedans. arg = x,y,z empaquetés
+/// (21+21+22 bits, au centimètre, décalés de 10 000 / 10 000 / 1 000).
+pub const ACT_TP_COORD: u32 = 60;
+/// 10/12 : le garde du corps prend le volant et me conduit au repère (moi à la place passager).
+pub const ACT_CHAUFFEUR: u32 = 61;
+/// 10/12 : le pitbull de garde. arg 1 = l'appeler, 0 = le renvoyer.
+pub const ACT_CHIEN: u32 = 62;
+/// 10/12 : un code d'habit (32 bits bas, et un 2e dans les 32 bits hauts)
+/// a RETIRER dans le même changement que le prochain ACT_HABIT_CHANGER.
+/// Une combinaison posée par-dessus veste + t-shirt + pantalon faisait planter le jeu.
+pub const ACT_HABIT_RETIRER_AUSSI: u32 = 63;
+/// 11/12 : vue à la première personne du jeu (arg 1 = allumer, 0 = éteindre).
+pub const ACT_PREMIERE: u32 = 65;
 /// 0 absent, 1 suit, 2 attend. Ne concerne que le PNJ recrute.
 pub static COMPAGNON_MODE: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);

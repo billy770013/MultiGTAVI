@@ -1,7 +1,8 @@
 [package]
 name = "billylanceur"
-version = "1.7.1"
+version = "1.8.4"
 edition = "2021"
+build = "build.rs"
 description = "BillyLanceur — le jeu, le salon, BillyCheat et l'agent, dans une seule fenetre."
 
 [[bin]]
@@ -26,6 +27,9 @@ features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 2

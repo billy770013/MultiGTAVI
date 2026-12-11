@@ -16,17 +16,60 @@ pub fn dossier_jeu() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         // mods\BillyMultijoueur\BillyLanceur.exe -> deux crans plus haut
         if let Some(p) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-            if p.join("bin").join("larp.exe").exists() {
+            if est_portage(p) {
                 return p.to_path_buf();
             }
         }
         if let Some(p) = exe.parent() {
-            if p.join("bin").join("larp.exe").exists() {
+            if est_portage(p) {
                 return p.to_path_buf();
             }
         }
     }
-    PathBuf::from(r"C:\Users\FlowUp\Desktop\GTA 6\CNF-Larp")
+    portage_le_plus_recent().unwrap_or_else(|| bureau().join("GTA 6").join("VODKA"))
+}
+
+/// Un dossier de portage : `bin\larp.exe` (CNF-Larp, LarpCity) ou, depuis
+/// le 11/12/2026, `vodka.exe` a la racine (Vodka, de skuza).
+fn exe_du_portage(p: &Path) -> Option<PathBuf> {
+    [p.join("vodka.exe"), p.join("bin").join("larp.exe")].into_iter().find(|e| e.exists())
+}
+
+fn est_portage(p: &Path) -> bool {
+    exe_du_portage(p).is_some()
+}
+
+/// A defaut, on CHERCHE le portage au lieu d'en nommer un.
+///
+/// Billy, le 09/12/2026, est passe de CNF-Larp a **LarpCity**, et le nom
+/// ecrit en dur ici pointait encore sur l'ancien. On balaie donc
+/// `Bureau\GTA 6\*` et on retient le dossier dont le `bin\larp.exe` est le
+/// plus recent : c'est toujours le portage que Billy vient d'installer.
+/// Comme ca le prochain changement de portage ne demandera rien.
+fn portage_le_plus_recent() -> Option<PathBuf> {
+    let mut trouve: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entree in std::fs::read_dir(bureau().join("GTA 6")).ok()? {
+        let dossier = match entree {
+            Ok(e) => e.path(),
+            Err(_) => continue,
+        };
+        let exe = match exe_du_portage(&dossier) {
+            Some(e) => e,
+            None => continue,
+        };
+        let quand = match std::fs::metadata(&exe).and_then(|m| m.modified()) {
+            Ok(q) => q,
+            Err(_) => continue,
+        };
+        let meilleur = match &trouve {
+            Some((connu, _)) => quand > *connu,
+            None => true,
+        };
+        if meilleur {
+            trouve = Some((quand, dossier));
+        }
+    }
+    trouve.map(|(_, d)| d)
 }
 
 fn bureau() -> PathBuf {
@@ -63,12 +106,19 @@ pub fn jeu(port: u16, jeton: &str, fichier: &str) -> Result<(), String> {
 }
 
 pub fn billycheat() -> Result<(), String> {
-    let exe = bureau().join("BillyCheat.exe");
+    // Depuis le 09/12/2026 BillyCheat voyage AVEC le portage, dans son
+    // dossier `billycheat\` (comme `multijoueur\` pour le multijoueur).
+    // On prend celui-la en premier : c'est le bon pour ce portage-ci.
+    // Le Bureau reste le recours, pour les anciennes installations.
+    let dans_portage = dossier_jeu().join("billycheat").join("BillyCheat.exe");
+    let sur_bureau = bureau().join("BillyCheat.exe");
+    let exe = if dans_portage.exists() { dans_portage } else { sur_bureau };
     if !exe.exists() {
         return Err(format!("introuvable : {}", exe.display()));
     }
+    let dossier = exe.parent().map(Path::to_path_buf).unwrap_or_else(bureau);
     Command::new(&exe)
-        .current_dir(bureau())
+        .current_dir(&dossier)
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())

@@ -66,6 +66,7 @@ mod sdlpad;
 mod vspawn;
 mod multiplayer;
 mod modmenu;
+mod premiere;
 mod proche;
 mod ui;
 

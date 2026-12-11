@@ -1,4 +1,4 @@
-# Billy MP — multijoueur maison pour le portage GIMZZY
+# Billy MP — multijoueur maison pour GTA VI sur PC (Vodka)
 
 Deux joueurs dans la même partie : on se voit, on se parle, à pied comme en voiture.
 Fait maison, tout le code est ici.
@@ -12,6 +12,8 @@ Fait maison, tout le code est ici.
 - **Les véhicules sont synchronisés** : on roule chacun dans sa caisse, on se voit conduire
 - **Le vocal** : micro en direct, touche `N` pour couper
 - **Un seul lanceur** : le jeu, le salon, le vocal — tout part de la même fenêtre
+- **Marche avec Vodka 0.5.5** (et toujours avec l'ancien portage GIMZZY) : le lanceur reconnaît `vodka.exe` tout seul
+- **Vue à la 1re personne** et lanceur pilotable depuis une tablette
 
 ![Deux voitures](images/deux-voitures.jpg)
 
@@ -36,7 +38,7 @@ et sa voix au salon, qui les renvoie aux autres. Rien ne passe par un service ti
 
 ## Je cherche un deuxième joueur
 
-Si tu as le **portage GIMZZY**, écris-moi : **Discord `@normall2`**
+Si tu as **Vodka** (ou le portage GIMZZY), écris-moi : **Discord `@normall2`**
 
 Tout ce qu'il y a à installer est dans ce dépôt, tu peux lire le code avant de lancer
 quoi que ce soit. Je parle français, mais on se débrouillera.

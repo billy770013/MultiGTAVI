@@ -27,6 +27,7 @@ mod notif;
 mod lancer;
 mod pont;
 mod salon;
+mod tele;
 mod voix;
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -304,18 +305,20 @@ fn main() {
 
     let fenetre = WindowBuilder::new()
         .with_title("BillyLanceur")
-        .with_inner_size(LogicalSize::new(880.0, 640.0))
+        .with_window_icon(
+            tao::window::Icon::from_rgba(include_bytes!("../icone/fenetre.rgba").to_vec(), 64, 64).ok(),
+        )
+        .with_inner_size(LogicalSize::new(940.0, 700.0))
         .with_min_inner_size(LogicalSize::new(760.0, 560.0))
         .build(&evenements)
         .unwrap();
 
-    let vue = {
+    // Un seul aiguillage pour les clics, qu'ils viennent de la fenetre ou
+    // de la TABLETTE (BillyOS, 11/12/2026, voir `tele.rs`).
+    let gerer: Arc<dyn Fn(&str) + Send + Sync> = {
         let monde = Arc::clone(&monde);
-        WebViewBuilder::new()
-            .with_html(include_str!("../ui/index.html"))
-            .with_background_color((22, 10, 38, 255))
-            .with_ipc_handler(move |message| {
-                let corps = message.body().to_string();
+        Arc::new(move |corps: &str| {
+                let corps = corps.to_string();
                 let quoi = champ(&corps, "quoi").unwrap_or("");
                 match quoi {
                     "entrer" => {
@@ -490,7 +493,20 @@ fn main() {
                     }
                     _ => {}
                 }
-            })
+        })
+    };
+
+    {
+        let gerer = Arc::clone(&gerer);
+        tele::demarrer(move |corps: &str| gerer(corps));
+    }
+
+    let vue = {
+        let gerer = Arc::clone(&gerer);
+        WebViewBuilder::new()
+            .with_html(include_str!("../ui/index.html"))
+            .with_background_color((0, 0, 0, 255))
+            .with_ipc_handler(move |message| gerer(message.body()))
             .build(&fenetre)
             .unwrap()
     };
@@ -569,7 +585,7 @@ fn main() {
                     texte_json(&pseudo),
                     voisins_json.join(","),
                     texte_json(if souci.is_empty() { &micro_souci } else { &souci }),
-                    lancer::tourne("larp"),
+                    lancer::tourne("larp") || lancer::tourne("vodka"),
                     lancer::tourne("BillyCheat"),
                     jeu_la,
                     voix::MICRO_OUVERT.load(Relaxed),
@@ -584,6 +600,7 @@ fn main() {
                     notif::pour_la_page(),
                     joueurs,
                 );
+                tele::publier(&script);
                 let _ = vue.evaluate_script(&script);
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {

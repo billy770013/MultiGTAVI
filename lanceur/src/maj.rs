@@ -16,7 +16,7 @@ use std::io::Read;
 /// Ce que le serveur annonce. Meme forme que les autres outils PC de
 /// Billy (BillyCut, BillyPKG…), pour qu'il n'y ait qu'une habitude.
 pub const MANIFESTE: &str =
-    "https://exemple.invalid/maj.json";
+    "https://srv1682564.hstgr.cloud/billybuild/i-3ca553629d7f2fd0/pc/billylanceur/maj.json";
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

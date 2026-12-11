@@ -30,7 +30,7 @@ use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize};
 
 use crate::portefeuille;
 use crate::vspawn;
@@ -65,6 +65,13 @@ const TASK_GO_STRAIGHT_TO_COORD: usize = 0x044C_5BE0;
 const IS_PED_WALKING: usize = 0x44C09C0;
 const SET_ENTITY_COORDS_NO_OFFSET: usize = 0x03C1_36D0;
 const GET_ENTITY_HEADING: usize = 0x03C0_9ED0;
+// 10/12 super-pouvoirs (table 1.0.2.1, « corroborated »)
+const IS_PED_JUMPING: usize = 0x04BD_0EA0;
+const TASK_VEHICLE_DRIVE_TO_COORD: usize = 0x044C_9120;
+const HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED: usize = 0x03C0_D050;
+const GET_PED_SOURCE_OF_DEATH: usize = 0x04BC_D860;
+const IS_PED_SHOOTING: usize = 0x04BD_1930;
+const IS_ENTITY_UPSIDEDOWN: usize = 0x03C0_E6F0;
 
 // --- Les « vitales » du personnage (mission 21/59, posé le 04/12) ---------
 //
@@ -224,6 +231,23 @@ const SET_GRAVITY_LEVEL: usize = 0x03E9_07E0;
 /// Ce n'est pas une native : celle qui lit le repère n'est pas identifiée
 /// dans ce build.
 const MAP_WAYPOINT: usize = 0x0AB5_56F0;
+/// 10/12 : le VRAI repère vient des natives du jeu (vérifié en direct avec Billy :
+/// repère posé à 63 m → la native rend un point à 63,6 m ; 0x0AB556F0 donnait ~470 m à côté).
+const IS_WAYPOINT_ACTIVE: usize = 0x044C_0DE0;
+const GET_WAYPOINT_COORDS: usize = 0x044B_E440;
+
+/// Position (x, y) du repère posé sur la carte, ou None s'il n'y en a pas.
+fn repere_natif(base: usize) -> Option<(f32, f32)> {
+    let mut c = Call::new();
+    // SAFETY: fil de script élu ; 0 argument, rend un bool.
+    if !unsafe { c.run(base, IS_WAYPOINT_ACTIVE) } || c.as_int() == 0 { return None; }
+    let mut c = Call::new();
+    // SAFETY: fil de script élu ; 0 argument, rend un Vector3.
+    if !unsafe { c.run(base, GET_WAYPOINT_COORDS) } { return None; }
+    let (x, y, _) = c.as_vector();
+    if !x.is_finite() || !y.is_finite() || (x == 0.0 && y == 0.0) { return None; }
+    Some((x, y))
+}
 
 /// Changer d'apparence. Le modèle doit être chargé en mémoire avant d'être
 /// porté, d'où `REQUEST_MODEL` puis l'attente de `HAS_MODEL_LOADED`.
@@ -327,7 +351,7 @@ const MAP_WAYPOINT_Y: usize = 0x14;
 /// la table des météos de LeonidaLoader (mod menu PS5), puis recoupée avec
 /// les noms de fichiers du jeu. `overcastdark` et `sandstorm` en viennent.
 /// L'ordre est celui de la table : du beau fixe à la tempête de sable.
-pub const METEOS: [(&str, u32); 14] = [
+pub const METEOS: [(&str, u32); 15] = [
     ("SUNNY", 0x614A_1F91),
     ("CLEAR", 0x36A8_3D84),
     ("CLOUDS", 0x30FD_AF5C),
@@ -342,6 +366,8 @@ pub const METEOS: [(&str, u32); 14] = [
     ("THUNDERSTORM", 0x7C1C_4A13),
     ("HURRICANE", 0x320D_0951),
     ("SANDSTORM", 0xB17F_6111),
+    // 10/12/2026 : la seule météo de weather.xml avec `Snow = 1.0` (essai NEIGE).
+    ("HAIL", 0x75A9_E268),
 ];
 
 /// L'empreinte « joaat » d'un nom, telle que le moteur la calcule.
@@ -519,6 +545,81 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static ELECTED: AtomicI64 = AtomicI64::new(0);
 static LAST_FRAME: AtomicI64 = AtomicI64::new(-1);
 
+// ---- 11/12/2026 : BillyCheat ne doit presque rien coûter au jeu ----
+// Mesure de Billy sous Vodka : 26 FPS sans BillyCheat.asi, 11-16 avec.
+// La greffe est sur PLAYER_PED_ID, que les scripts du jeu appellent des
+// centaines de fois par image : chaque passage coûtait au moins un appel de
+// native (GET_FRAME_COUNT). Désormais, une fois le fil élu, on sort tout de
+// suite, sans aucun appel au jeu, si le dernier tour date de moins de
+// TOUR_MIN ; et les lectures pour l'affichage ne tournent qu'un tour sur 5.
+const TOUR_MIN_US: u64 = 40_000; // 25 tours par seconde au plus
+static DEBUT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static DERNIER_TOUR_US: AtomicU64 = AtomicU64::new(0);
+static TOURS: AtomicU64 = AtomicU64::new(0);
+
+fn maintenant_us() -> u64 {
+    DEBUT.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+// ---- 11/12/2026 soir : CHRONO. Billy : 27 FPS sans BillyCheat.asi, 15 avec.
+// On mesure au compteur du processeur (rdtsc, ~20 cycles, pas d'appel
+// système) : le nombre de passages dans la greffe, le temps passé dans le
+// chemin rapide et dans chaque morceau du tour, et on l'écrit au journal
+// toutes les 10 s. Le chemin rapide lui-même passe à rdtsc.
+#[inline(always)]
+fn cycles() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+/// Cycles du processeur par microseconde (mesuré au premier tour).
+static CYC_PAR_US: AtomicU64 = AtomicU64::new(0);
+static CYC_REF: std::sync::OnceLock<(u64, std::time::Instant)> = std::sync::OnceLock::new();
+static DERNIER_TOUR_CYC: AtomicU64 = AtomicU64::new(0);
+static TOUR_MIN_CYC: AtomicU64 = AtomicU64::new(0);
+static PASSAGES: AtomicU64 = AtomicU64::new(0);
+static PASSAGES_LENTS: AtomicU64 = AtomicU64::new(0);
+static CYC_LENTS: AtomicU64 = AtomicU64::new(0);
+const NOMS_MORCEAUX: [&str; 20] = ["entree", "publish", "apply+act", "compagnon", "apparence+tp", "noclip+pouvoirs", "apparaitre+escorte", "armes+vehicules+devenir", "manette", "multijoueur", "recettes", "meteo", "mp.position+camera", "mp.voiture", "mp.envoi", "mp.essai", "mp.tenue", "mp.metaped", "mp.fantome", "mp.proxy"];
+static MORCEAUX: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+fn sous_chrono() -> impl FnMut(usize) { let mut t = cycles(); move |i| { let n = cycles(); MORCEAUX[i].fetch_add(n.wrapping_sub(t), Relaxed); t = n; } }
+static CHRONO_DEBUT: AtomicU64 = AtomicU64::new(0);
+
+fn etalonner() {
+    if CYC_PAR_US.load(Relaxed) != 0 { return; }
+    let (c0, t0) = *CYC_REF.get_or_init(|| (cycles(), std::time::Instant::now()));
+    let us = t0.elapsed().as_micros() as u64;
+    if us >= 200_000 {
+        let par_us = ((cycles() - c0) / us).max(1);
+        CYC_PAR_US.store(par_us, Relaxed);
+        TOUR_MIN_CYC.store(par_us * TOUR_MIN_US, Relaxed);
+        CHRONO_DEBUT.store(cycles(), Relaxed);
+    }
+}
+
+fn chrono_bilan() {
+    let par_us = CYC_PAR_US.load(Relaxed);
+    if par_us == 0 { return; }
+    let debut = CHRONO_DEBUT.load(Relaxed);
+    let maintenant = cycles();
+    let duree_us = (maintenant - debut) / par_us;
+    if duree_us < 10_000_000 { return; }
+    if CHRONO_DEBUT.compare_exchange(debut, maintenant, Relaxed, Relaxed).is_err() { return; }
+    let s = duree_us as f64 / 1e6;
+    let ms_par_s = |c: u64| c as f64 / par_us as f64 / 1000.0 / s;
+    let mut detail = String::new();
+    let mut total = 0u64;
+    for (i, m) in MORCEAUX.iter().enumerate() {
+        let c = m.swap(0, Relaxed);
+        total += c;
+        if c > 0 { detail.push_str(&format!("{}={:.1} ", NOMS_MORCEAUX[i], ms_par_s(c))); }
+    }
+    tracing::info!(
+        passages_par_s = (PASSAGES.swap(0, Relaxed) as f64 / s) as u64,
+        passages_lents_par_s = (PASSAGES_LENTS.swap(0, Relaxed) as f64 / s) as u64,
+        lents_ms_par_s = format_args!("{:.1}", ms_par_s(CYC_LENTS.swap(0, Relaxed))),
+        tours_ms_par_s = format_args!("{:.1}", ms_par_s(total)),
+        detail = %detail,
+        "CHRONO (ms de jeu consommes par seconde)"
+    );
+}
+
 thread_local! {
     /// Empêche notre greffe de se rappeler elle-même : on appelle
     /// `PLAYER_PED_ID` depuis l'intérieur de sa propre greffe, et sans ce
@@ -613,6 +714,8 @@ static NOCLIP_DERNIER_Z: AtomicU64 = AtomicU64::new(0);
 static NOCLIP_MS: AtomicU64 = AtomicU64::new(0);
 /// La vitesse de croisiere, en dixiemes : 10 = 10 m/s. Reglable plus tard.
 const NOCLIP_VITESSE: f32 = 10.0;
+/// Vitesse choisie dans BillyCheat (1..20), 10 par défaut.
+static NOCLIP_VITESSE_CHOISIE: AtomicU64 = AtomicU64::new(10);
 /// La transparence pendant le vol, en pourcent.
 const NOCLIP_TRANSPARENCE: f32 = 60.0;
 
@@ -685,6 +788,7 @@ pub unsafe fn install(base: usize) {
                     std::ptr::addr_of!(crate::garderobe::TABLE) as usize
                 ),
                 reglages = format_args!("{:#x}", &FANTOME_REGLAGES as *const _ as usize),
+                tenue = format_args!("{:#x}", std::ptr::addr_of!(TENUE_PORTEE) as usize),
                 essai_rva = format_args!("{:#x}", &ESSAI_RVA as *const _ as usize),
                 essai_nb = format_args!("{:#x}", &ESSAI_NB as *const _ as usize),
                 essai_cellules = format_args!("{:#x}", &ESSAI_CELLULES as *const _ as usize),
@@ -707,6 +811,15 @@ pub unsafe fn install(base: usize) {
 /// # Safety
 /// Appelé par la greffe, sur un fil de script du jeu.
 unsafe extern "C" fn player_ped_id_entered(_regs: *mut Regs) {
+    PASSAGES.fetch_add(1, Relaxed);
+    // Chemin rapide : fil élu et dernier tour trop récent → rien du tout.
+    if ELECTED.load(Relaxed) != 0
+        && cycles().wrapping_sub(DERNIER_TOUR_CYC.load(Relaxed)) < TOUR_MIN_CYC.load(Relaxed)
+    {
+        return;
+    }
+    let c0 = cycles();
+    PASSAGES_LENTS.fetch_add(1, Relaxed);
     // Déjà à l'intérieur : c'est notre propre appel qui repasse par ici. On
     // laisse filer vers la vraie fonction, qui rendra le joueur.
     if BUSY.with(|b| b.replace(true)) {
@@ -714,6 +827,7 @@ unsafe extern "C" fn player_ped_id_entered(_regs: *mut Regs) {
     }
     let _ = catch_unwind(AssertUnwindSafe(tick));
     BUSY.with(|b| b.set(false));
+    CYC_LENTS.fetch_add(cycles().wrapping_sub(c0), Relaxed);
 }
 
 /// Un tour de menu, une fois par image, sur le fil élu.
@@ -722,6 +836,7 @@ fn tick() {
     if base == 0 {
         return;
     }
+    etalonner();
 
     let frame = i64::from(call_int(base, GET_FRAME_COUNT));
     if frame == LAST_FRAME.load(Relaxed) {
@@ -733,6 +848,13 @@ fn tick() {
         return;
     }
     LAST_FRAME.store(frame, Relaxed);
+    DERNIER_TOUR_US.store(maintenant_us(), Relaxed);
+    DERNIER_TOUR_CYC.store(cycles(), Relaxed);
+    chrono_bilan();
+    let mut t = cycles();
+    let mut marque = |i: usize| { let n = cycles(); MORCEAUX[i].fetch_add(n.wrapping_sub(t), Relaxed); t = n; };
+    // Un tour sur 5 (~5 par seconde) : ce qui ne sert qu'à l'affichage.
+    let lent = TOURS.fetch_add(1, Relaxed) % 5 == 0;
 
     // Qui est le joueur ? On passe par notre propre greffe : le garde-fou
     // ci-dessus la laisse filer, et la vraie fonction nous rend le résultat.
@@ -748,32 +870,59 @@ fn tick() {
         return;
     }
 
-    publish(base, ped);
-    memoriser_pnj_vise(base, ped);
-    mon_modele(base, ped);
+    marque(0);
+    if lent {
+        publish(base, ped);
+        memoriser_pnj_vise(base, ped);
+        mon_modele(base, ped);
+    }
+    marque(1);
     apply(base, ped);
     act(base, ped);
+    marque(2);
     compagnon_coup_suite(base, ped);
     compagnon_defense_suite(base, ped);
+    marque(3);
     // Un changement d'apparence demandé plus tôt avance d'une image.
     apparence_suite(base);
     // Un téléport propre demandé plus tôt avance d'une image.
     tp_propre_suite(base, ped);
+    marque(4);
     noclip_suite(base, ped);
+    // 11/12 : vue 1re personne.
+    // Billy le 11/12 : chez lui la caméra 1re personne ne se fige pas en voiture → on la garde partout.
+    if crate::premiere::VOULU.load(Relaxed) {
+        crate::premiere::tick(base, false);
+    }
+    pouvoirs_suite(base, ped);
+    permanent_suite(base, ped);
+    marque(5);
+    apparaitre_suite(base, ped);
+    escorte_suite(base, ped);
+    marque(6);
     // Un don d'arme lance plus tot avance d'une image.
     armes_suite(base, ped);
     vehicules_suite(base);
     devenir_suite(base, ped);
+    marque(7);
     // Couper (ou rendre) la manette au jeu, selon ce que BillyCheat demande.
     crate::sdlpad::suivre(ui::MODMENU_BLOQUE_MANETTE.load(Relaxed) != 0);
+    marque(8);
     multiplayer_tick(base, ped);
-    meteo_vue(base);
+    marque(9);
+    recettes_suite(base, ped);
+    marque(10);
+    if lent {
+        meteo_vue(base);
+    }
+    marque(11);
 }
 
 /// Le réseau tourne sur son propre fil ; ici on ne fait que lire les états
 /// déjà reçus. Le PNJ recruté sert de doublure distante uniquement si Billy
 /// a coché cette option dans le launcher avant de démarrer le jeu.
 fn multiplayer_tick(base: usize, ped: [u64; 2]) {
+    let mut m = sous_chrono();
     let Some((x, y, z)) = ou_suis_je(base, ped) else { return };
     let mut c = Call::new();
     c.entity(ped);
@@ -790,19 +939,30 @@ fn multiplayer_tick(base: usize, ped: [u64; 2]) {
         let values = [cx, cy, cz, rx, ry, rz];
         values.iter().all(|v| v.is_finite() && v.abs() < 1_000_000.0).then_some(values)
     } else { None };
+    m(12);
     // **Dans quoi roule Billy ?** Sans ca, l'autre le verrait flotter le
     // long de la route, assis dans le vide.
     let (en_voiture, modele) = match voiture_de(base, ped) {
         Some(v) => (true, modele_de(base, v)),
         None => (false, 0),
     };
+    m(13);
     let remote = multiplayer::publish([x, y, z], heading, en_voiture, modele, camera);
 
+    m(14);
     // Une fonction a essayer, envoyee par le VPS pendant que Billy joue.
     essai_tick(base, ped);
 
+    // Un changement d'habit en cours : le ticket arrive quelques images plus tard.
+    m(15);
+    tenue_tick(base, ped);
+    m(16);
+    mp_tick(base, ped);
+    m(17);
+
     // **Le corps du joueur distant.** C'est lui qu'on voit en jeu.
     fantome_tick(base, ped, [x, y, z], remote);
+    m(18);
 
     let Some(remote) = remote else { return };
     if std::env::var_os("BILLY_MP_COMPANION_PROXY").as_deref() != Some(std::ffi::OsStr::new("1")) { return; }
@@ -939,13 +1099,9 @@ fn publish(base: usize, ped: [u64; 2]) {
         ui::MODMENU_HEALTH_MAX.store(c.as_int(), Relaxed);
     }
 
-    if let (Some(x), Some(y)) = (
-        read32(base + MAP_WAYPOINT + MAP_WAYPOINT_X),
-        read32(base + MAP_WAYPOINT + MAP_WAYPOINT_Y),
-    ) {
-        ui::MODMENU_MAP_X.store(x, Relaxed);
-        ui::MODMENU_MAP_Y.store(y, Relaxed);
-    }
+    let (x, y) = repere_natif(base).unwrap_or((0.0, 0.0));
+    ui::MODMENU_MAP_X.store(x.to_bits(), Relaxed);
+    ui::MODMENU_MAP_Y.store(y.to_bits(), Relaxed);
 
     ui::MODMENU_CALLS.store(CALLS.load(Relaxed), Relaxed);
     ui::MODMENU_FAULTS.store(FAULTS.load(Relaxed), Relaxed);
@@ -1793,10 +1949,19 @@ fn compagnon_coup_suite(base: usize, ped: [u64; 2]) {
 /// Don direct à un PNJ non joueur, puis vérification dans son inventaire.
 fn compagnon_equiper(base: usize) -> bool {
     let Some(cible) = compagnon_cible(base) else { return false };
-    let arme = ui::armes::ARMES.iter().find(|a| a.interne == "weapon_pistol_service");
+    // 10/12 (Billy : « le garde du corps a une mitraillette avec balles infinies ») : mitraillette
+    // d'assaut d'abord, le pistolet de service seulement si elle manque.
+    let arme = ["weapon_smg_assault", "weapon_smg_combatpdw", "weapon_pistol_service"]
+        .iter().find_map(|n| ui::armes::ARMES.iter().find(|a| a.interne == *n));
     let Some(arme) = arme else { return false };
+    // 10/12 : le journal disait « possede=false » à chaque fois : GIVE_WEAPON_COLLECTION_TO_PED ne donne
+    // rien dans ce build. On passe par le même chemin que le don d'arme au joueur (VI_GIVE_ITEM_TO_PED_ASYNC).
+    if let Some(i) = ui::armes::ARMES.iter().position(|a| std::ptr::eq(a, arme)) {
+        let lance = donner_arme(base, cible, i);
+        tracing::info!(lance, arme = arme.interne, "compagnon : arme par la voie du joueur");
+    }
     let mut c = Call::new();
-    c.entity(cible).cell(arme.cle).int(120);
+    c.entity(cible).cell(arme.cle).int(9999);
     let parti = unsafe { c.run(base, GIVE_WEAPON_COLLECTION_TO_PED) };
     let mut c = Call::new();
     c.entity(cible).cell(arme.cle).int(0).flag(false);
@@ -1806,6 +1971,13 @@ fn compagnon_equiper(base: usize) -> bool {
         c.entity(cible).cell(arme.cle).flag(true).cell(0).flag(false).flag(false).cell(0);
         unsafe { c.run(base, SET_CURRENT_PED_WEAPON) };
     }
+    // Chargeur infini : il ne recharge jamais et ne tombe jamais à sec.
+    let mut c = Call::new();
+    c.entity(cible).flag(true);
+    // SAFETY: fil de script élu ; même forme que pour le joueur (MUNITIONS INFINIES).
+    unsafe { c.run(base, SET_PED_INFINITE_AMMO_CLIP) };
+    // 10/12 : l'arme donnée interrompait sa tâche (Billy : « quand je lui donne l'arme il reste bloqué »).
+    ESC_ORDRE_MS[0].store(0, Relaxed);
     tracing::info!(parti, possede, arme = arme.interne, "compagnon : équipement");
     possede
 }
@@ -1933,6 +2105,25 @@ fn act(base: usize, ped: [u64; 2]) {
         ui::ACT_GARDEROBE_LIRE => garderobe_lire(base, ped),
         ui::ACT_GARDEROBE_PORTER => garderobe_porter(base, arg as usize, true),
         ui::ACT_GARDEROBE_RETIRER => garderobe_porter(base, arg as usize, false),
+        ui::ACT_HABIT_RETIRER_AUSSI => tenue_aussi(arg),
+        ui::ACT_PREMIERE => crate::premiere::basculer(base, arg != 0),
+        // 11/12 : habits par MetaPed (méthode Kerosene). L'ancien chemin
+        // « tenue complète » (tenue_changer) n'est plus appelé : il faisait planter.
+        ui::ACT_HABIT_CHANGER => mp_changer(base, ped, arg, false),
+        ui::ACT_HABIT_ENLEVER => mp_changer(base, ped, arg, true),
+        ui::ACT_TENUE_LIRE => mp_lire(base, ped) || tenue_lire(base, ped),
+        ui::ACT_REDEVENIR => redevenir(base, ped),
+        ui::ACT_CHAUFFEUR => chauffeur(base, ped),
+        ui::ACT_CHIEN => chien(base, ped, arg),
+        ui::ACT_TP_COORD => {
+            let x = (arg & 0x1F_FFFF) as f32 / 100.0 - 10_000.0;
+            let y = ((arg >> 21) & 0x1F_FFFF) as f32 / 100.0 - 10_000.0;
+            let z = (arg >> 42) as f32 / 100.0 - 1_000.0;
+            tp_moi(base, ped, x, y, z)
+        }
+        ui::ACT_FAIRE_APPARAITRE => apparaitre(base, ped, arg),
+        ui::ACT_PERSO_PERMANENT => { PERMANENT.store(arg as i64 - 1, Relaxed); PERM_ESSAIS.store(0, Relaxed); true }
+        ui::ACT_NOCLIP_VITESSE => { NOCLIP_VITESSE_CHOISIE.store(arg.clamp(1, 20), Relaxed); true }
         ui::ACT_COMPAGNON_RECRUTER => compagnon_recruter(base, ped),
         ui::ACT_COMPAGNON_LIBERER => compagnon_liberer(base),
         ui::ACT_COMPAGNON_SUIVRE => {
@@ -1947,6 +2138,7 @@ fn act(base: usize, ped: [u64; 2]) {
         ui::ACT_COMPAGNON_EQUIPER => compagnon_equiper(base),
         ui::ACT_COMPAGNON_PROTEGER => compagnon_proteger(base, ped),
         ui::ACT_COMPAGNON_ATTAQUER_CIBLE => compagnon_attaquer_cible(base, ped),
+        ACT_RECETTE => recette(base, ped, arg),
         _ => false,
     };
     ui::MODMENU_LAST_OK.store(ok, Relaxed);
@@ -2067,6 +2259,8 @@ static ARME_POIGNEE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 static ARME_IMAGE0: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 /// L'indice de l'arme demandée, pour la mettre en main une fois reçue.
 static ARME_INDICE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 10/12 : à qui on donne l'arme (le joueur, ou le garde du corps). [0,0] = le joueur.
+static ARME_CIBLE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// Combien d'images on laisse à la tâche. Kerosene en donne 90 ; un don
 /// répond normalement en quelques images.
@@ -2345,6 +2539,13 @@ fn devenir(base: usize, ped: [u64; 2], i: usize) -> bool {
     DEV_IMAGE0.store(LAST_FRAME.load(Relaxed), Relaxed);
     DEV_VIEUX[0].store(ped[0], Relaxed);
     DEV_VIEUX[1].store(ped[1], Relaxed);
+    // 10/12 : on retient le VRAI héros (Jason/Lucia) une seule fois, pour « redevenir » même après
+    // plusieurs changements (Lucia -> Billy -> chat : DEV_VIEUX ne garde que le dernier corps).
+    let cle_moi = ui::MODMENU_MOI_MODELE.load(Relaxed);
+    if cle_moi == CLE_JASON || cle_moi == CLE_LUCIA {
+        ORIGINAL[0].store(ped[0], Relaxed);
+        ORIGINAL[1].store(ped[1], Relaxed);
+    }
     DEV_XY.store(u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32), Relaxed);
     DEV_Z.store(u64::from(z.to_bits()), Relaxed);
     DEV_CAP.store(u64::from(cap.to_bits()), Relaxed);
@@ -2353,6 +2554,499 @@ fn devenir(base: usize, ped: [u64; 2], i: usize) -> bool {
 }
 
 /// La suite du changement de personnage, une image a la fois.
+/// 10/12 MODE PERMANENT (Billy veut « Billy » du jeu à la place de Jason) : si le jeu remet Jason ou
+/// Lucia, on refait `devenir` vers le perso choisi. Jamais pendant un changement de héros, jamais deux
+/// essais à moins de 10 s ; après 3 retours en 2 minutes (une mission impose son héros), pause 5 minutes.
+static PERMANENT: AtomicI64 = AtomicI64::new(-1);
+static PERM_DERNIER: AtomicI64 = AtomicI64::new(-100_000);
+static PERM_ESSAIS: AtomicI64 = AtomicI64::new(0);
+static PERM_FENETRE: AtomicI64 = AtomicI64::new(0);
+const CLE_JASON: u64 = 0xFBF1_DAE4_1545_B75D;
+const CLE_LUCIA: u64 = 0x6B13_B6B4_3F95_9856;
+fn permanent_suite(base: usize, ped: [u64; 2]) {
+    let i = PERMANENT.load(Relaxed);
+    let image = LAST_FRAME.load(Relaxed);
+    if i < 0 || image % 60 != 0 || DEV_ETAPE.load(Relaxed) != 0 || ped == [0, 0] { return; }
+    let Some(perso) = ui::peds::PEDS.get(i as usize) else { return; };
+    let cle = ui::MODMENU_MOI_MODELE.load(Relaxed);
+    if cle == perso.cle || (cle != CLE_JASON && cle != CLE_LUCIA) { return; }
+    let mut c = Call::new();
+    // SAFETY: fil de script élu ; 0 argument, rend un bool.
+    if unsafe { c.run(base, IS_PLAYER_SWITCH_IN_PROGRESS) } && c.as_int() != 0 { return; }
+    if image - PERM_DERNIER.load(Relaxed) < 600 { return; }
+    if image - PERM_FENETRE.load(Relaxed) > 7200 { PERM_FENETRE.store(image, Relaxed); PERM_ESSAIS.store(0, Relaxed); }
+    if PERM_ESSAIS.load(Relaxed) >= 3 {
+        if image - PERM_DERNIER.load(Relaxed) < 18_000 { return; }
+        PERM_ESSAIS.store(0, Relaxed); PERM_FENETRE.store(image, Relaxed);
+    }
+    PERM_DERNIER.store(image, Relaxed);
+    PERM_ESSAIS.fetch_add(1, Relaxed);
+    tracing::info!(cle = format_args!("{cle:#x}"), vers = i, "mode permanent : le jeu a remis le heros, je refais devenir");
+    devenir(base, ped, i as usize);
+}
+
+static ORIGINAL: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// 10/12 REDEVENIR LE HÉROS ORIGINAL (Billy : « un bouton pour redevenir la Lucia original »).
+/// L'original n'a jamais été supprimé : il est caché, figé, 25 m sous terre. On le remonte à notre
+/// place, on lui rend la commande, et le corps emprunté part sous terre à son tour (étape 3).
+fn redevenir(base: usize, ped: [u64; 2]) -> bool {
+    let orig = [ORIGINAL[0].load(Relaxed), ORIGINAL[1].load(Relaxed)];
+    if orig == [0, 0] || orig == ped || DEV_ETAPE.load(Relaxed) != 0 {
+        tracing::warn!("redevenir : pas d'original connu (ou déjà lui)");
+        return false;
+    }
+    let mut c = Call::new();
+    c.entity(orig);
+    // SAFETY: fil de script élu.
+    if !(unsafe { c.run(base, DOES_ENTITY_EXIST) } && c.as_int() != 0) {
+        tracing::warn!("redevenir : l'original n'existe plus (rechargement ?)");
+        ORIGINAL[0].store(0, Relaxed);
+        ORIGINAL[1].store(0, Relaxed);
+        return false;
+    }
+    PERMANENT.store(-1, Relaxed);
+    let Some((x, y, z)) = ou_suis_je(base, ped) else { return false };
+    let mut h = Call::new();
+    h.entity(ped);
+    // SAFETY: idem.
+    let cap = if unsafe { h.run(base, GET_ENTITY_HEADING) } { h.as_float() } else { 0.0 };
+    let mut c = Call::new();
+    c.entity(orig).flag(false);
+    // SAFETY: idem.
+    unsafe { c.run(base, FREEZE_ENTITY_POSITION) };
+    let mut c = Call::new();
+    c.entity(orig).flag(true).flag(true).flag(false);
+    // SAFETY: idem.
+    unsafe { c.run(base, SET_ENTITY_COLLISION) };
+    montrer(base, orig);
+    poser(base, orig, x, y, z);
+    let mut c = Call::new();
+    c.entity(orig).float(cap);
+    // SAFETY: idem.
+    unsafe { c.run(base, SET_ENTITY_HEADING) };
+    let mut c = Call::new();
+    // SAFETY: idem.
+    let joueur = if unsafe { c.run(base, GET_PLAYER_INDEX) } { c.as_int() } else { 0 };
+    let mut c = Call::new();
+    c.int(joueur).entity(orig).flag(true).flag(false).flag(false);
+    // SAFETY: idem ; même forme que dans devenir_suite.
+    let passe = unsafe { c.run(base, CHANGE_PLAYER_PED) };
+    // L'étape 3 de devenir_suite remontre le corps courant et coule « le vieux » (ici l'emprunté).
+    DEV_VIEUX[0].store(ped[0], Relaxed);
+    DEV_VIEUX[1].store(ped[1], Relaxed);
+    DEV_IMAGE0.store(LAST_FRAME.load(Relaxed) - 1, Relaxed);
+    DEV_ETAPE.store(3, Relaxed);
+    tracing::info!(passe, "redevenir : le héros original reprend la main");
+    passe
+}
+
+/// 10/12 FAIRE APPARAÎTRE UN PERSO (Billy : « je veux pouvoir faire spawn des ped »).
+/// Même création que `devenir` (VI_CREATE_PED_ASYNC), 4 m devant, puis selon le mode :
+/// 0 passant (il vit sa vie), 1 garde du corps (recruté comme le compagnon), 2 ennemi (il m'attaque).
+static APP_ETAPE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static APP_PORTEUR: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static APP_POIGNEE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static APP_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static APP_CLE: AtomicU64 = AtomicU64::new(0);
+static APP_IMAGE0: AtomicI64 = AtomicI64::new(0);
+
+fn apparaitre(base: usize, ped: [u64; 2], arg: u64) -> bool {
+    let i = (arg & 0xFFFF) as usize;
+    let mode = ((arg >> 16) & 0xFF) as u32;
+    let Some(perso) = ui::peds::PEDS.get(i) else { return false };
+    if APP_ETAPE.load(Relaxed) != 0 || ped == [0, 0] {
+        tracing::warn!("apparaitre : une creation est deja en cours");
+        return false;
+    }
+    let prog = vspawn::programme_courant(base);
+    if prog == 0 { return false; }
+    let jeton = vspawn::jeton_pour(prog, vspawn::TYPE_PED);
+    if jeton == 0 { return false; }
+    let mut c = Call::new();
+    c.cell(perso.cle);
+    // SAFETY: fil de script élu.
+    unsafe { c.run(base, REQUEST_MODEL) };
+    let Some((x, y, z)) = ou_suis_je(base, ped) else { return false };
+    let mut h = Call::new();
+    h.entity(ped);
+    // SAFETY: idem ; cap en radians dans GTA 6.
+    let cap = if unsafe { h.run(base, GET_ENTITY_HEADING) } { h.as_float() } else { 0.0 };
+    let (dx, dy) = (-cap.sin() * 4.0, cap.cos() * 4.0);
+    // Il nous regarde : demi-tour par rapport à notre cap.
+    let son_cap = cap + std::f32::consts::PI;
+    let mut c = Call::new();
+    for cellule in vspawn::bloc_ped(perso.cle, x + dx, y + dy, z + 0.5, son_cap, jeton) {
+        c.cell(cellule);
+    }
+    // SAFETY: idem ; 14 cellules, comme dans devenir.
+    let parti = unsafe { c.run(base, vspawn::CREATE_PED_ASYNC) };
+    let tache = if parti { c.as_cell() } else { 0 };
+    if tache == 0 { return false; }
+    // SAFETY: adresse relevée par Kerosene sur ce build.
+    let (porteur, poignee) = unsafe { vspawn::epingler(base, tache) };
+    if poignee == 0 { return false; }
+    for (slot, v) in APP_PORTEUR.iter().zip(porteur) { slot.store(v, Relaxed); }
+    APP_POIGNEE.store(poignee, Relaxed);
+    APP_MODE.store(mode, Relaxed);
+    APP_CLE.store(perso.cle, Relaxed);
+    APP_IMAGE0.store(LAST_FRAME.load(Relaxed), Relaxed);
+    APP_ETAPE.store(1, Relaxed);
+    tracing::info!(perso = perso.nom, mode, "apparaitre : creation lancee");
+    true
+}
+
+fn apparaitre_suite(base: usize, ped: [u64; 2]) {
+    if APP_ETAPE.load(Relaxed) == 0 { return; }
+    if LAST_FRAME.load(Relaxed) - APP_IMAGE0.load(Relaxed) > 600 {
+        APP_ETAPE.store(0, Relaxed);
+        tracing::warn!("apparaitre : trop long, on abandonne");
+        return;
+    }
+    let Some(etat) = vspawn::etat_tache(APP_POIGNEE.load(Relaxed)) else { return };
+    if etat.statut < 5 { return; }
+    let mut porteur = [0u64; 4];
+    for (v, slot) in porteur.iter_mut().zip(APP_PORTEUR.iter()) { *v = slot.load(Relaxed); }
+    // SAFETY: la tâche est terminée (statut >= 5), seul cas sûr.
+    unsafe { vspawn::desepingler(base, &mut porteur) };
+    APP_ETAPE.store(0, Relaxed);
+    let neuf = etat.entite;
+    if neuf == [0, 0] || etat.erreur != 0 {
+        tracing::warn!(erreur = format_args!("{:#x}", etat.erreur), "apparaitre : pas cree");
+        return;
+    }
+    montrer(base, neuf);
+    let mut c = Call::new();
+    c.cell(APP_CLE.load(Relaxed));
+    // SAFETY: fil de script élu : on rend le modèle au jeu.
+    unsafe { c.run(base, SET_MODEL_AS_NO_LONGER_NEEDED) };
+    match APP_MODE.load(Relaxed) {
+        1 => {
+            // Garde du corps : on le désigne comme cible récente, et le recrutement du compagnon le prend.
+            COMPAGNON_CIBLE_0.store(neuf[0], Relaxed);
+            COMPAGNON_CIBLE_1.store(neuf[1], Relaxed);
+            COMPAGNON_CIBLE_MS.store(maintenant_ms(), Relaxed);
+            let ok = compagnon_recruter(base, ped);
+            // Le garde du corps qu'on fait apparaître arrive armé et protège tout de suite.
+            if ok { compagnon_proteger(base, ped); }
+            tracing::info!(ok, "apparaitre : garde du corps");
+        }
+        2 => {
+            let mut c = Call::new();
+            c.entity(neuf).entity(ped).cell(0).int(0).int(0).int(0);
+            // SAFETY: idem ; même forme que compagnon_un_coup.
+            let ok = unsafe { c.run(base, TASK_COMBAT_PED) };
+            tracing::info!(ok, "apparaitre : ennemi");
+        }
+        3 => {
+            // Le pitbull : invincible, dans mon groupe (il me suit et défend son chef).
+            CHIEN[0].store(neuf[0], Relaxed);
+            CHIEN[1].store(neuf[1], Relaxed);
+            let mut c = Call::new();
+            c.entity(neuf).flag(true).flag(true);
+            // SAFETY: fil de script élu.
+            unsafe { c.run(base, SET_ENTITY_AS_MISSION_ENTITY) };
+            let mut c = Call::new();
+            c.entity(neuf).flag(true);
+            // SAFETY: idem.
+            unsafe { c.run(base, SET_ENTITY_INVINCIBLE) };
+            let ok = dans_mon_groupe(base, ped, neuf);
+            sans_peur(base, ped, neuf);
+            tracing::info!(ok, "apparaitre : animal");
+        }
+        _ => tracing::info!("apparaitre : passant"),
+    }
+}
+
+// 10/12 mains nues (fiche 01-natives/2026-12-10-melee-impossible-apres-devenir.md)
+const GET_DEFAULT_UNARMED_WEAPON_HASH: usize = 0x04A8_2C80;
+const GET_CURRENT_PED_WEAPON: usize = 0x04A8_2950;
+const IS_PED_CARRYING_WEAPON: usize = 0x04A8_92B0;
+const SET_DISABLE_AMBIENT_MELEE_MOVE: usize = 0x03E9_0100;
+
+/// Donne au corps courant l'arme « mains nues » pour que le coup de poing remarche.
+/// Le bon hachage n'est pas prouvé : on essaie celui que le jeu donne, puis 0x5595784F (Kerosene),
+/// puis 0xA2719263 (weapon_unarmed), et on garde le premier que le ped dit porter. Tout est journalisé.
+fn mains_nues(base: usize, p: [u64; 2]) {
+    let mut tampon: [u64; 2] = [0; 2];
+    let mut c = Call::new();
+    c.entity(p).cell(tampon.as_mut_ptr() as u64).int(0).flag(false);
+    // SAFETY: fil de script élu ; le pointeur désigne notre tampon local, vivant pendant l'appel.
+    let lu = unsafe { c.run(base, GET_CURRENT_PED_WEAPON) };
+    let mut c = Call::new();
+    c.entity(p);
+    // SAFETY: idem.
+    let defaut = if unsafe { c.run(base, GET_DEFAULT_UNARMED_WEAPON_HASH) } { c.as_cell() & 0xFFFF_FFFF } else { 0 };
+    tracing::info!(lu, arme_actuelle = format_args!("{:#x}", tampon[0]), defaut = format_args!("{defaut:#x}"),
+        "mains nues : avant");
+    let mut choisi = 0u64;
+    for h in [defaut, 0x5595_784F, 0xA271_9263] {
+        if h == 0 { continue; }
+        let mut c = Call::new();
+        c.entity(p).cell(h).flag(true).int(0).flag(false).flag(false).int(0);
+        // SAFETY: idem ; 8 cellules, forme corroborée.
+        unsafe { c.run(base, SET_CURRENT_PED_WEAPON) };
+        let mut c = Call::new();
+        c.entity(p).cell(h);
+        // SAFETY: idem.
+        let porte = unsafe { c.run(base, IS_PED_CARRYING_WEAPON) } && c.as_int() != 0;
+        tracing::info!(hachage = format_args!("{h:#x}"), porte, "mains nues : essai");
+        if porte { choisi = h; break; }
+    }
+    let mut c = Call::new();
+    c.entity(p).flag(false);
+    // SAFETY: idem.
+    unsafe { c.run(base, SET_DISABLE_AMBIENT_MELEE_MOVE) };
+    tracing::info!(choisi = format_args!("{choisi:#x}"), "mains nues : fini");
+}
+
+/// 10/12 LE PITBULL (Billy : « je veux le pitbull, et si je monte en voiture il monte avec moi »).
+static CHIEN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+const PITBULL: &str = "CRM_DOG_TERRIERBULLPITAMERICAN_M_00";
+
+fn chien_actuel(base: usize) -> Option<[u64; 2]> {
+    let c = [CHIEN[0].load(Relaxed), CHIEN[1].load(Relaxed)];
+    (c != [0, 0] && entite_existe(base, c)).then_some(c)
+}
+
+fn dans_mon_groupe(base: usize, moi: [u64; 2], membre: [u64; 2]) -> bool {
+    let mut groupe = groupe_de(base, moi);
+    if groupe == [0, 0] {
+        let mut c = Call::new();
+        c.int(0);
+        // SAFETY: fil de script élu.
+        if unsafe { c.run(base, CREATE_GROUP) } { groupe = c.as_entity(); }
+        if groupe == [0, 0] { return false; }
+        let mut c = Call::new();
+        c.entity(moi).entity(groupe).flag(false);
+        // SAFETY: idem.
+        unsafe { c.run(base, SET_PED_AS_GROUP_LEADER) };
+    }
+    let mut c = Call::new();
+    c.entity(membre).entity(groupe);
+    // SAFETY: idem.
+    unsafe { c.run(base, SET_PED_AS_GROUP_MEMBER) };
+    let mut c = Call::new();
+    c.entity(membre).entity(moi).flag(true);
+    // SAFETY: idem.
+    unsafe { c.run(base, SET_PED_CAN_TELEPORT_TO_GROUP_LEADER) };
+    groupe_de(base, membre) == groupe
+}
+
+/// arg 0 = renvoyer l'animal ; sinon arg = indice PEDS + 1 de l'animal choisi (Billy : « c'est moi qui choisis, un tigre ou autre »).
+fn chien(base: usize, ped: [u64; 2], arg: u64) -> bool {
+    let voulu = if arg == 0 { None } else { ui::peds::PEDS.get(arg as usize - 1).map(|_| arg as usize - 1) };
+    // Un autre animal est demandé : on renvoie l'ancien d'abord.
+    if let (Some(i), Some(c0)) = (voulu, chien_actuel(base)) {
+        let mut m = Call::new();
+        m.entity(c0);
+        // SAFETY: fil de script élu.
+        let cle = if unsafe { m.run(base, GET_ENTITY_MODEL) } { m.as_cell() } else { 0 };
+        if cle != ui::peds::PEDS[i].cle { chien(base, ped, 0); }
+    }
+    let appeler = voulu.is_some();
+    if !appeler {
+        if let Some(c0) = chien_actuel(base) {
+            let mut c = Call::new();
+            c.entity(c0);
+            // SAFETY: fil de script élu.
+            unsafe { c.run(base, REMOVE_PED_FROM_GROUP) };
+            let mut c = Call::new();
+            c.entity(c0).flag(false);
+            // SAFETY: idem.
+            unsafe { c.run(base, SET_ENTITY_INVINCIBLE) };
+        }
+        CHIEN[0].store(0, Relaxed);
+        CHIEN[1].store(0, Relaxed);
+        return true;
+    }
+    if chien_actuel(base).is_some() { return true; }
+    let i = voulu.or_else(|| ui::peds::PEDS.iter().position(|p| p.nom == PITBULL)).unwrap_or(0);
+    apparaitre(base, ped, i as u64 | (3 << 16))
+}
+
+/// Deux fois par seconde : en voiture, le chien monte derrière ; à pied, il ressort à côté de moi.
+static ESC_VIE: AtomicI64 = AtomicI64::new(-1);
+static ESC_COMBAT_MS: AtomicU64 = AtomicU64::new(0);
+static ESC_ORDRE_MS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+const SET_PED_FLEE_ATTRIBUTES: usize = 0x04BD_8D60;
+const SET_PED_COMBAT_ATTRIBUTES: usize = 0x03CD_7A40;
+const TASK_FOLLOW_TO_OFFSET_OF_ENTITY: usize = 0x044C_58A0;
+
+/// 10/12 L'ESCORTE (Billy : le garde du corps reste bloqué après l'arme, ne me protège pas, ne monte
+/// pas en voiture, a peur quand je tire ; le chien ne suit pas non plus). Deux fois par seconde, pour le
+/// garde du corps ET l'animal : jamais peur, il me suit à pied, monte dans ma voiture, ressort avec moi,
+/// revient si je suis loin, et attaque celui qui me fait mal.
+fn escorte_suite(base: usize, ped: [u64; 2]) {
+    if LAST_FRAME.load(Relaxed) % 30 != 0 || ped == [0, 0] { return; }
+    let garde = [COMPAGNON_PED_0.load(Relaxed), COMPAGNON_PED_1.load(Relaxed)];
+    let garde = (garde != [0, 0] && garde != ped && entite_existe(base, garde)
+        && ui::COMPAGNON_MODE.load(Relaxed) != 2).then_some(garde);   // 2 = « attends-moi » : on le laisse
+    let animal = chien_actuel(base);
+    if garde.is_none() && animal.is_none() { return; }
+    let maintenant = maintenant_ms();
+
+    // 1. Quelqu'un me fait mal → tous sur lui.
+    let vie = sante_entite(base, ped).map_or(-1, i64::from);
+    let avant = ESC_VIE.swap(vie, Relaxed);
+    let mut c = Call::new();
+    c.entity(ped);
+    // SAFETY: fil de script élu.
+    let touche = unsafe { c.run(base, HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED) } && c.as_int() != 0;
+    if (touche || (avant > 0 && vie >= 0 && vie < avant))
+        && maintenant.saturating_sub(ESC_COMBAT_MS.load(Relaxed)) > 3_000 {
+        let mut c = Call::new();
+        c.entity(ped);
+        // SAFETY: idem.
+        let agresseur = if unsafe { c.run(base, GET_PED_SOURCE_OF_DEATH) } { c.as_entity() } else { [0, 0] };
+        for f in [garde, animal].into_iter().flatten() {
+            let ok = if agresseur != [0, 0] && agresseur != ped && agresseur != f && Some(agresseur) != garde
+                && Some(agresseur) != animal && entite_existe(base, agresseur) {
+                let mut c = Call::new();
+                c.entity(f).entity(agresseur).cell(0).int(0).int(0).int(0);
+                // SAFETY: idem ; même forme que compagnon_un_coup.
+                unsafe { c.run(base, TASK_COMBAT_PED) }
+            } else if let Some((x, y, z)) = ou_suis_je(base, ped) {
+                let mut c = Call::new();
+                c.entity(f).vector(x, y, z).float(40.0).int(0).int(0).int(0).int(0).float(0.0);
+                // SAFETY: idem.
+                unsafe { c.run(base, TASK_COMBAT_HATED_TARGETS) }
+            } else { false };
+            tracing::info!(ok, agresseur = format_args!("{:#x}", agresseur[0]), "escorte : il me défend");
+        }
+        ESC_COMBAT_MS.store(maintenant, Relaxed);
+        let mut c = Call::new();
+        c.entity(ped);
+        // SAFETY: idem.
+        unsafe { c.run(base, CLEAR_ENTITY_LAST_DAMAGE_ENTITY) };
+        return;
+    }
+    let en_combat = maintenant.saturating_sub(ESC_COMBAT_MS.load(Relaxed)) < 12_000;
+
+    let ma = voiture_de(base, ped);
+    let Some((x, y, z)) = ou_suis_je(base, ped) else { return };
+    for (k, f) in [garde, animal].into_iter().enumerate() {
+        let Some(f) = f else { continue };
+        // Toutes les 5 s : jamais peur (le jeu remet ses réflexes après une arme, un combat, une voiture).
+        if LAST_FRAME.load(Relaxed) % 300 == 0 { sans_peur(base, ped, f); }
+        let la_sienne = voiture_de(base, f);
+        match ma {
+            // 2. Je suis en voiture : il monte (passager pour le garde, derrière pour l'animal).
+            Some(v) => {
+                if la_sienne == Some(v) { continue; }
+                let sieges: &[i32] = if k == 0 { &[0, 1, 2] } else { &[1, 2, 0] };
+                for &siege in sieges {
+                    let mut c = Call::new();
+                    c.entity(f).entity(v).int(siege);
+                    // SAFETY: idem ; 5 cellules (ped, véhicule, siège).
+                    unsafe { c.run(base, SET_PED_INTO_VEHICLE) };
+                    if voiture_de(base, f) == Some(v) { break; }
+                }
+            }
+            None => {
+                // 3. Je suis à pied et lui encore en voiture : il ressort à côté de moi.
+                if la_sienne.is_some() {
+                    poser(base, f, x + if k == 0 { 1.5 } else { -1.5 }, y, z);
+                    continue;
+                }
+                let Some((fx, fy, fz)) = ou_suis_je(base, f) else { continue };
+                let d = ((fx - x).powi(2) + (fy - y).powi(2) + (fz - z).powi(2)).sqrt();
+                // 4. Trop loin (téléport, chute…) : il revient d'un coup.
+                if d > 60.0 {
+                    poser(base, f, x + if k == 0 { 1.5 } else { -1.5 }, y, z);
+                    continue;
+                }
+                // 5. Il me suit en courant, sans jamais avoir peur — sauf s'il est en train de se battre.
+                if en_combat || d < 5.0 { continue; }
+                if maintenant.saturating_sub(ESC_ORDRE_MS[k].load(Relaxed)) < 3_000 { continue; }
+                ESC_ORDRE_MS[k].store(maintenant, Relaxed);
+                sans_peur(base, ped, f);
+                let mut c = Call::new();
+                c.entity(f).entity(ped).vector(if k == 0 { 1.2 } else { -1.2 }, -1.5, 0.0)
+                    .float(3.0).int(-1).float(2.0).flag(true).flag(false).flag(false).flag(false).flag(false);
+                // SAFETY: idem ; 14 cellules, ce que la table annonce.
+                unsafe { c.run(base, TASK_FOLLOW_TO_OFFSET_OF_ENTITY) };
+            }
+        }
+    }
+}
+
+/// Jamais peur, toujours prêt à se battre, et dans le même camp que moi.
+fn sans_peur(base: usize, moi: [u64; 2], f: [u64; 2]) {
+    let mut c = Call::new();
+    c.entity(f).int(0).flag(false);
+    // SAFETY: fil de script élu.
+    unsafe { c.run(base, SET_PED_FLEE_ATTRIBUTES) };
+    for attribut in [5, 46] {   // 5 = se bat même contre plus armé, 46 = se bat toujours
+        let mut c = Call::new();
+        c.entity(f).int(attribut).flag(true);
+        // SAFETY: idem.
+        unsafe { c.run(base, SET_PED_COMBAT_ATTRIBUTES) };
+    }
+    let mut c = Call::new();
+    c.entity(moi);
+    // SAFETY: idem.
+    let camp = if unsafe { c.run(base, GET_PED_RELATIONSHIP_GROUP_HASH) } { c.as_cell() & 0xFFFF_FFFF } else { 0 };
+    if camp != 0 {
+        let mut c = Call::new();
+        c.entity(f).cell(camp);
+        // SAFETY: idem.
+        unsafe { c.run(base, SET_PED_RELATIONSHIP_GROUP_HASH) };
+    }
+}
+
+static CHAUFFEUR_MS: AtomicU64 = AtomicU64::new(0);
+const GET_CLOSEST_VEHICLE: usize = 0x04A8_24C0;
+/// 10/12 CHAUFFEUR : le garde du corps conduit, moi passager, direction le repère de la carte.
+fn chauffeur(base: usize, ped: [u64; 2]) -> bool {
+    let garde = [COMPAGNON_PED_0.load(Relaxed), COMPAGNON_PED_1.load(Relaxed)];
+    if garde == [0, 0] || !entite_existe(base, garde) {
+        tracing::warn!("chauffeur : pas de garde du corps");
+        return false;
+    }
+    let proche = || {
+        let (x, y, z) = ou_suis_je(base, ped)?;
+        let mut c = Call::new();
+        c.vector(x, y, z).float(40.0).cell(0).int(70);
+        // SAFETY: fil de script élu ; 5 cellules (position, rayon, modèle 0 = tous, drapeaux).
+        if !unsafe { c.run(base, GET_CLOSEST_VEHICLE) } { return None; }
+        let v = c.as_entity();
+        (v != [0, 0]).then_some(v)
+    };
+    let Some(v) = voiture_de(base, ped).or_else(|| ma_voiture(base)).or_else(proche) else {
+        tracing::warn!("chauffeur : pas de voiture");
+        return false;
+    };
+    let Some((x, y)) = repere_natif(base) else {
+        tracing::warn!("chauffeur : pas de repère sur la carte");
+        return false;
+    };
+    let z = hauteur_du_sol(base, x, y).unwrap_or(30.0);
+    // Il ne doit pas descendre se battre en route.
+    COMPAGNON_PROTECTION_ON.store(false, Relaxed);
+    // D'abord MOI à la place passager (sinon le siège conducteur est encore pris par moi), puis lui au volant.
+    let mut c = Call::new();
+    c.entity(ped).entity(v).int(0);
+    // SAFETY: fil de script élu ; siège 0 = passager avant.
+    unsafe { c.run(base, SET_PED_INTO_VEHICLE) };
+    let mut c = Call::new();
+    c.entity(garde).entity(v).int(-1);
+    // SAFETY: idem ; siège -1 = conducteur.
+    unsafe { c.run(base, SET_PED_INTO_VEHICLE) };
+    CHAUFFEUR_MS.store(maintenant_ms(), Relaxed);
+    let mut m = Call::new();
+    m.entity(v);
+    // SAFETY: idem.
+    let modele = if unsafe { m.run(base, GET_ENTITY_MODEL) } { m.as_cell() } else { 0 };
+    let mut c = Call::new();
+    // (conducteur, véhicule, destination, vitesse, ?, modèle, style « pressé mais prudent », arrêt à 15 m, ?)
+    c.entity(garde).entity(v).vector(x, y, z).float(30.0).int(0).cell(modele).int(786_469).float(15.0).float(-1.0);
+    // SAFETY: idem ; 12 cellules, ce que la table annonce.
+    let ok = unsafe { c.run(base, TASK_VEHICLE_DRIVE_TO_COORD) };
+    tracing::info!(ok, x, y, z, "chauffeur : en route vers le repère");
+    ok
+}
+
 fn devenir_suite(base: usize, ped: [u64; 2]) {
     let etape = DEV_ETAPE.load(Relaxed);
     if etape == 0 {
@@ -2374,11 +3068,15 @@ fn devenir_suite(base: usize, ped: [u64; 2]) {
         }
         if depuis % 30 == 0 {
             let vieux = [DEV_VIEUX[0].load(Relaxed), DEV_VIEUX[1].load(Relaxed)];
-            if vieux != [0, 0] {
+            if vieux != [0, 0] && vieux != ped_courant {
                 if let Some((x, y, z)) = ou_suis_je(base, ped_courant) {
                     poser(base, vieux, x, y, z - 25.0);
                 }
             }
+        }
+        // 10/12 : le nouveau corps ne frappe pas (tous persos + animaux) → lui rendre les mains nues.
+        if (depuis == 20 || depuis == 100) && ped_courant != [0, 0] {
+            mains_nues(base, ped_courant);
         }
         if depuis > 120 {
             DEV_ETAPE.store(0, Relaxed);
@@ -2683,6 +3381,8 @@ fn donner_arme(base: usize, ped: [u64; 2], i: usize) -> bool {
     }
     ARME_POIGNEE.store(poignee, Relaxed);
     ARME_INDICE.store(i as u32, Relaxed);
+    ARME_CIBLE[0].store(ped[0], Relaxed);
+    ARME_CIBLE[1].store(ped[1], Relaxed);
     ARME_IMAGE0.store(LAST_FRAME.load(Relaxed), Relaxed);
     ARME_ETAPE.store(1, Relaxed);
     true
@@ -2713,9 +3413,11 @@ fn armes_suite(base: usize, ped: [u64; 2]) {
             ARME_ETAPE.store(0, Relaxed);
 
             let i = ARME_INDICE.load(Relaxed) as usize;
+            let cible = [ARME_CIBLE[0].load(Relaxed), ARME_CIBLE[1].load(Relaxed)];
+            let qui = if cible != [0, 0] { cible } else { ped };
             let en_main = ui::armes::ARMES.get(i).is_some_and(|arme| {
                 let mut c = Call::new();
-                c.entity(ped)
+                c.entity(qui)
                     .cell(u64::from(arme.hash))
                     .flag(true)
                     .cell(0)
@@ -2801,12 +3503,54 @@ fn poser(base: usize, ped: [u64; 2], x: f32, y: f32, z: f32) -> bool {
     }
 }
 
+/// 10/12 (Billy : « si je suis dans une voiture la voiture vient avec moi, sinon ça nique la mission ») :
+/// tout téléport du joueur passe par ici ; en voiture, c'est la VOITURE qu'on déplace (le joueur suit dedans).
+fn tp_moi(base: usize, ped: [u64; 2], x: f32, y: f32, z: f32) -> bool {
+    let voiture = voiture_de(base, ped);
+    let ok = match voiture {
+        Some(v) => {
+            tracing::info!("teleport : avec la voiture");
+            poser(base, v, x, y, z)
+        }
+        None => poser(base, ped, x, y, z),
+    };
+    // 10/12 (Billy : « quand je me tp mon garde du corps se tp pas à moi ») : le compagnon suit.
+    // En voiture il monte à la place passager (siège 0), à pied il arrive à 1,5 m.
+    let garde = [COMPAGNON_PED_0.load(Relaxed), COMPAGNON_PED_1.load(Relaxed)];
+    if ok && garde != [0, 0] && garde != ped && entite_existe(base, garde) {
+        let mut assis = false;
+        if let Some(v) = voiture {
+            let mut c = Call::new();
+            c.entity(garde).entity(v).int(0);
+            // SAFETY: fil de script élu ; 5 cellules (ped, véhicule, siège).
+            assis = unsafe { c.run(base, SET_PED_INTO_VEHICLE) };
+        }
+        if !assis {
+            poser(base, garde, x + 1.5, y, z);
+        }
+        tracing::info!(assis, "teleport : le garde du corps suit");
+    }
+    if ok {
+        if let Some(chien) = chien_actuel(base) {
+            let mut assis = false;
+            if let Some(v) = voiture {
+                let mut c = Call::new();
+                c.entity(chien).entity(v).int(1);
+                // SAFETY: fil de script élu.
+                assis = unsafe { c.run(base, SET_PED_INTO_VEHICLE) };
+            }
+            if !assis { poser(base, chien, x - 1.5, y, z); }
+        }
+    }
+    ok
+}
+
 fn tp_relatif(base: usize, ped: [u64; 2], avant: f32, haut: f32) -> bool {
     let Some((x, y, z)) = ou_suis_je(base, ped) else {
         return false;
     };
     if avant == 0.0 {
-        return poser(base, ped, x, y, z + haut);
+        return tp_moi(base, ped, x, y, z + haut);
     }
     // Vers où regarde-t-il ? Le cap est en degrés, 0 = nord.
     let mut c = Call::new();
@@ -2814,21 +3558,15 @@ fn tp_relatif(base: usize, ped: [u64; 2], avant: f32, haut: f32) -> bool {
     // SAFETY: fil de script élu.
     let cap = if unsafe { c.run(base, GET_ENTITY_HEADING) } { c.as_float() } else { 0.0 };
     let r = cap.to_radians();
-    poser(base, ped, x - r.sin() * avant, y + r.cos() * avant, z + haut)
+    tp_moi(base, ped, x - r.sin() * avant, y + r.cos() * avant, z + haut)
 }
 
 fn tp_repere(base: usize, ped: [u64; 2]) -> bool {
-    let (Some(mx), Some(my)) = (
-        read32(base + MAP_WAYPOINT + MAP_WAYPOINT_X),
-        read32(base + MAP_WAYPOINT + MAP_WAYPOINT_Y),
-    ) else {
-        tracing::warn!(
-            adresse = format_args!("{:#x}", base + MAP_WAYPOINT),
-            "repere : memoire illisible a cette adresse"
-        );
+    let Some((x, y)) = repere_natif(base) else {
+        tracing::warn!("repere : aucun repere pose sur la carte (IS_WAYPOINT_ACTIVE)");
         return false;
     };
-    let (x, y) = (f32::from_bits(mx), f32::from_bits(my));
+    let (mx, my) = (x.to_bits(), y.to_bits());
     // Le 06/12 ce teleport ne faisait rien chez Billy, et sans trace on ne
     // pouvait pas dire si le repere etait vide ou si l'adresse etait fausse.
     // Elle avait ete relevee a la main le 02/12 et jamais reverifiee.
@@ -2873,7 +3611,7 @@ fn tp_repere(base: usize, ped: [u64; 2]) -> bool {
     // (`tp_propre`, lui, garde ses 300 m : là c'est une altitude d'ATTENTE
     // pendant que le décor charge, et il cherche ensuite la hauteur du sol.)
     let z = moi.map_or(50.0, |(_, _, z)| z);
-    poser(base, ped, x, y, z)
+    tp_moi(base, ped, x, y, z)
 }
 
 /// Demande la hauteur du sol à la verticale d'un point.
@@ -2918,17 +3656,11 @@ fn tp_propre(base: usize, ped: [u64; 2]) -> bool {
         // dessus, et Billy appuie souvent deux fois.
         return false;
     }
-    let (Some(mx), Some(my)) = (
-        read32(base + MAP_WAYPOINT + MAP_WAYPOINT_X),
-        read32(base + MAP_WAYPOINT + MAP_WAYPOINT_Y),
-    ) else {
-        tracing::warn!(
-            adresse = format_args!("{:#x}", base + MAP_WAYPOINT),
-            "repere : memoire illisible a cette adresse"
-        );
+    let Some((x, y)) = repere_natif(base) else {
+        tracing::warn!("repere : aucun repere pose sur la carte (IS_WAYPOINT_ACTIVE)");
         return false;
     };
-    let (x, y) = (f32::from_bits(mx), f32::from_bits(my));
+    let (mx, my) = (x.to_bits(), y.to_bits());
     // Le 06/12 ce teleport ne faisait rien chez Billy, et sans trace on ne
     // pouvait pas dire si le repere etait vide ou si l'adresse etait fausse.
     // Elle avait ete relevee a la main le 02/12 et jamais reverifiee.
@@ -3116,7 +3848,10 @@ fn camera_rot(base: usize, ped: [u64; 2]) -> Option<(f32, f32)> {
     // SAFETY: fil de script élu ; RVA relevee dans la table des natives.
     let ok = unsafe { c.run(base, GET_GAMEPLAY_CAM_ROT) };
     let (a, b, d) = if ok { c.as_vector() } else { (0.0, 0.0, 0.0) };
-    let trois = [a, b, d];
+    // 10/12 VÉRIFIÉ EN DIRECT avec Billy : GTA 6 rend la rotation de la caméra en RADIANS
+    // (regard à l'horizon -0,14 ; vers le ciel 1,52 ≈ 87°). Le code croyait à des degrés :
+    // le cap ne bougeait presque pas et le vol libre partait toujours du même côté.
+    let trois = [a.to_degrees(), b.to_degrees(), d.to_degrees()];
     if !trois.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -3128,6 +3863,10 @@ fn camera_rot(base: usize, ped: [u64; 2]) -> Option<(f32, f32)> {
     let a_son_cap = ped != [0, 0] && unsafe { c.run(base, GET_ENTITY_HEADING) };
     let cap_perso = c.as_float();
 
+    // 10/12 (journal du jeu) : x=tangage, y=roulis (~0), z=cap — et le cap du perso est AUSSI
+    // en radians (4,1 = 235°). Le choix automatique prenait le roulis (toujours 0) : le vol libre
+    // allait toujours dans la même direction. Le cap est le 3e nombre, point.
+    CAM_RANG.store(2, Relaxed);
     let mut rang = CAM_RANG.load(Relaxed);
     if rang > 2 {
         // Pas encore choisi : on mesure, cette image-ci.
@@ -3240,7 +3979,8 @@ fn noclip_suite(base: usize, ped: [u64; 2]) {
     const MAJ: i32 = 0x10;
     const ALT: i32 = 0x12;
     let mult = if touche(MAJ) || mrapide { 4.0 } else { 1.0 } * if touche(ALT) { 0.25 } else { 1.0 };
-    let v = NOCLIP_VITESSE * mult * dt;
+    let v = (NOCLIP_VITESSE_CHOISIE.load(Relaxed).clamp(1, 20) as f32) * mult * dt;
+    let _ = NOCLIP_VITESSE;
 
     // « Avant » suit le regard, hauteur comprise ; le pas de cote reste a plat.
     let (fx, fy, fz) = (-yaw.sin() * pitch.cos(), yaw.cos() * pitch.cos(), pitch.sin());
@@ -3253,7 +3993,8 @@ fn noclip_suite(base: usize, ped: [u64; 2]) {
         noclip_memoriser(px, py, pz);
         poser(base, ped, px, py, pz);
         let mut c = Call::new();
-        c.entity(ped).float(yaw_deg);
+        // GTA 6 : cap en RADIANS (GET_ENTITY_HEADING rend 0..6,28), donc on le donne en radians.
+        c.entity(ped).float(yaw);
         // SAFETY: fil de script élu ; RVA relevee dans la table des natives.
         unsafe { c.run(base, SET_ENTITY_HEADING) };
         // La ou le jeu dit qu'il est VRAIMENT, pour ne pas prendre un
@@ -3364,7 +4105,7 @@ fn tp_propre_suite(base: usize, ped: [u64; 2]) {
         // à travers.
         None => z,
     };
-    let pose = poser(base, ped, x, y, zf);
+    let pose = tp_moi(base, ped, x, y, zf);
     tracing::info!(x, y, zf, pose, images = depuis, "TP PROPRE : pose");
     TP_POSE.store(frame, Relaxed);
     TP_ETAPE.store(2, Relaxed);
@@ -3591,6 +4332,117 @@ fn voiture_simple(base: usize, rva: usize, valeur: Option<f32>) -> bool {
     }
     // SAFETY: fil de script élu.
     unsafe { c.run(base, rva) }
+}
+
+/// 10/12 SUPER-POUVOIRS + ANTI-TONNEAU, appelé à chaque image. Les natives « THIS_FRAME » de GTA V
+/// n'existent pas dans GTA 6 : on les imite comme vicehook (menu.cpp tickSuperJump / tickAimedShots).
+static SAUT_PRECEDENT: AtomicBool = AtomicBool::new(false);
+static L3_PRECEDENT: AtomicBool = AtomicBool::new(false);
+static TIR_IMAGE: AtomicI64 = AtomicI64::new(-100);
+fn pouvoirs_suite(base: usize, ped: [u64; 2]) {
+    let flags = ui::MODMENU_FLAGS.load(Relaxed);
+    let image = LAST_FRAME.load(Relaxed);
+    if ped == [0, 0] { return; }
+
+    // Super saut : au début de chaque saut, une grosse poussée vers le haut et vers l'avant.
+    if flags & ui::FLAG_SUPER_SAUT != 0 {
+        let mut c = Call::new();
+        c.entity(ped);
+        // SAFETY: fil de script élu.
+        let saute = unsafe { c.run(base, IS_PED_JUMPING) } && c.as_int() != 0;
+        if saute && !SAUT_PRECEDENT.load(Relaxed) {
+            let mut h = Call::new();
+            h.entity(ped);
+            // SAFETY: idem ; GTA 6 rend le cap en radians.
+            let cap = if unsafe { h.run(base, GET_ENTITY_HEADING) } { h.as_float() } else { 0.0 };
+            let (fx, fy) = (-cap.sin(), cap.cos());
+            let mut v = Call::new();
+            v.entity(ped).vector(fx * 8.0, fy * 8.0, 16.0);
+            // SAFETY: idem.
+            unsafe { v.run(base, SET_ENTITY_VELOCITY) };
+        }
+        SAUT_PRECEDENT.store(saute, Relaxed);
+    }
+
+    // Balles explosives / incendiaires : sur ce que le joueur vise quand il tire (une fois toutes les 8 images).
+    if flags & (ui::FLAG_BALLES_EXPLOSIVES | ui::FLAG_BALLES_FEU | ui::FLAG_CANON_VOITURES) != 0 && image - TIR_IMAGE.load(Relaxed) >= 8 {
+        let mut c = Call::new();
+        c.entity(ped);
+        // SAFETY: fil de script élu.
+        let tire = unsafe { c.run(base, IS_PED_SHOOTING) } && c.as_int() != 0;
+        if tire {
+            let mut j = Call::new();
+            // SAFETY: idem.
+            let joueur = if unsafe { j.run(base, GET_PLAYER_INDEX) } { j.as_int() } else { 0 };
+            let mut cible: [u64; 2] = [0, 0];
+            let mut a = Call::new();
+            a.int(joueur).cell(cible.as_mut_ptr() as u64);
+            // SAFETY: idem ; le pointeur désigne notre tampon local, vivant pendant l'appel.
+            let vise = unsafe { a.run(base, GET_ENTITY_PLAYER_IS_FREE_AIMING_AT) } && a.as_int() != 0;
+            if vise && cible != [0, 0] && cible != ped {
+                TIR_IMAGE.store(image, Relaxed);
+                if flags & ui::FLAG_BALLES_EXPLOSIVES != 0 {
+                    if let Some((x, y, z)) = ou_suis_je(base, cible) {
+                        let mut e = Call::new();
+                        e.vector(x, y, z).int(2).float(1.0).flag(true).flag(false).float(0.5);
+                        // SAFETY: idem.
+                        unsafe { e.run(base, ADD_EXPLOSION) };
+                    }
+                }
+                if flags & ui::FLAG_CANON_VOITURES != 0 {
+                    let mut t = Call::new();
+                    t.entity(cible);
+                    // SAFETY: idem.
+                    let est_ped = unsafe { t.run(base, IS_ENTITY_A_PED) } && t.as_int() != 0;
+                    if !est_ped {
+                        let mut h = Call::new();
+                        h.entity(ped);
+                        // SAFETY: idem ; cap en radians.
+                        let cap = if unsafe { h.run(base, GET_ENTITY_HEADING) } { h.as_float() } else { 0.0 };
+                        let mut v = Call::new();
+                        v.entity(cible).vector(-cap.sin() * 45.0, cap.cos() * 45.0, 18.0);
+                        // SAFETY: idem.
+                        unsafe { v.run(base, SET_ENTITY_VELOCITY) };
+                    }
+                }
+                if flags & ui::FLAG_BALLES_FEU != 0 {
+                    let mut f = Call::new();
+                    f.entity(cible).float(10.0).int(0).int(0);
+                    // SAFETY: idem.
+                    unsafe { f.run(base, START_ENTITY_FIRE) };
+                }
+            }
+        }
+    }
+
+    // Boost L3 : en voiture, un appui sur L3 (front montant) pousse la voiture à 40 m/s.
+    if flags & ui::FLAG_BOOST_L3 != 0 {
+        // DualSense : lue par BillyCheat et déposée dans MODMENU_MANETTE (bit L3) ;
+        // XInput reste pour une manette Xbox.
+        let l3 = ui::MODMENU_MANETTE.load(Relaxed) & ui::MANETTE_L3 != 0
+            || crate::sdlpad::bouton_appuye(0x0040);
+        if l3 && !L3_PRECEDENT.load(Relaxed) {
+            if let Some(v) = voiture_de(base, ped) {
+                let mut c = Call::new();
+                c.entity(v).float(40.0).flag(true);
+                // SAFETY: fil de script élu ; même appel que voiture_pousser.
+                unsafe { c.run(base, SET_VEHICLE_FORWARD_SPEED) };
+            }
+        }
+        L3_PRECEDENT.store(l3, Relaxed);
+    }
+
+    // Anti-tonneau : si la voiture est sur le toit, on la remet sur ses roues (deux fois par seconde).
+    if flags & ui::FLAG_ANTI_TONNEAU != 0 && image % 30 == 0 {
+        if let Some(v) = ma_voiture(base) {
+            let mut c = Call::new();
+            c.entity(v);
+            // SAFETY: fil de script élu.
+            if unsafe { c.run(base, IS_ENTITY_UPSIDEDOWN) } && c.as_int() != 0 {
+                voiture_roues(base);
+            }
+        }
+    }
 }
 
 fn voiture_roues(base: usize) -> bool {
@@ -4031,12 +4883,32 @@ static FANTOME_VU: AtomicI64 = AtomicI64::new(0);
 static FANTOME_BLIP: AtomicI64 = AtomicI64::new(0);
 static FANTOME_BLIP_ESSAI: AtomicI64 = AtomicI64::new(0);
 static FANTOME_PROCHAIN_ESSAI: AtomicI64 = AtomicI64::new(0);
+
+/// **Le combat entre joueurs.** Est-ce que le corps distant est deja arme
+/// et fache ? Sert a ne basculer ses reglages qu'une fois.
+static PVP_PRET: AtomicBool = AtomicBool::new(false);
+/// A partir de quelle image redonner la consigne de combat.
+static PVP_PROCHAINE: AtomicI64 = AtomicI64::new(0);
+/// L'arme qu'on lui met dans les mains : le pistolet militaire.
+/// (`weapon_pistol_military`, cle relevee dans `ui/armes.rs`.)
+const PVP_ARME: u64 = 0x5782_72D0_E411_D025;
 static FANTOME_CIBLE_X: AtomicU64 = AtomicU64::new(0);
 static FANTOME_CIBLE_Y: AtomicU64 = AtomicU64::new(0);
 static FANTOME_CIBLE_CONNUE: AtomicBool = AtomicBool::new(false);
 static FANTOME_DERNIER_MOUVEMENT: AtomicI64 = AtomicI64::new(0);
 static FANTOME_MARCHE: AtomicBool = AtomicBool::new(false);
 static FANTOME_TACHE_IMAGE: AtomicI64 = AtomicI64::new(0);
+/// Sa sante a la derniere image, et le moment ou on l'a vue baisser.
+/// Billy, le 08/12/2026 : « j'arrive a le frapper mais il se re-teleporte ».
+/// On le repositionnait 30 fois par seconde : chaque coup qui le repoussait
+/// etait annule dans la foulee. Apres un coup on le laisse encaisser.
+static FANTOME_SANTE: AtomicI64 = AtomicI64::new(0);
+static FANTOME_FRAPPE_MS: AtomicI64 = AtomicI64::new(0);
+/// Combien de temps on le laisse tranquille apres un coup, en millisecondes.
+const FANTOME_ENCAISSE_MS: i64 = 2_500;
+/// Au-dela de cette distance on le repose quand meme : sinon un joueur
+/// qui le frappe sans arret pourrait le laisser a l'autre bout de la rue.
+const FANTOME_ENCAISSE_MAX: f32 = 18.0;
 /// La vitesse du joueur distant, lissee, en metres par seconde.
 static FANTOME_VITESSE: AtomicU64 = AtomicU64::new(0);
 /// La voiture du fantome : son entite, son modele, et ou en est sa
@@ -4106,6 +4978,9 @@ fn fantome_tick(
             if corps == [0, 0] || !entite_existe(base, corps) {
                 // Le jeu l'a déchargé : on repart de zéro.
                 FANTOME_ETAPE.store(0, Relaxed);
+                PVP_PRET.store(false, Relaxed);
+    FANTOME_SANTE.store(0, Relaxed);
+    FANTOME_FRAPPE_MS.store(0, Relaxed);
                 return;
             }
             let [x, y, z] = ou.position;
@@ -4160,8 +5035,31 @@ fn fantome_tick(
             }
             fantome_voiture_ranger(base);
 
+            // Le combat entre joueurs, s'il est allume. Quand il se bat,
+            // on ne lui donne plus de consigne de marche : elle ecraserait
+            // le combat et il ne tirerait jamais. On continue en revanche
+            // a le reposer s'il decroche vraiment.
+            let pvp = fantome_pvp_tick(base, moi, corps, image);
+
+            // Vient-il de prendre un coup ? Si sa sante a baisse, on note
+            // l'instant et on le laisse reagir au lieu de le recoller.
+            let maintenant = maintenant_ms() as i64;
+            if let Some(v) = sante_entite(base, corps) {
+                let avant = FANTOME_SANTE.swap(i64::from(v), Relaxed);
+                if avant > 0 && i64::from(v) < avant {
+                    FANTOME_FRAPPE_MS.store(maintenant, Relaxed);
+                }
+            }
+            let frappe = FANTOME_FRAPPE_MS.load(Relaxed);
+            let encaisse = frappe > 0
+                && maintenant.saturating_sub(frappe) < FANTOME_ENCAISSE_MS
+                && ecart < FANTOME_ENCAISSE_MAX;
+
             let methode = FANTOME_REGLAGES[0].load(Relaxed);
-            if ecart > reglage(1, FANTOME_RATTRAPAGE) || methode == 2 {
+            if encaisse {
+                // Il se fait taper : on ne touche plus a sa position ni a
+                // ses consignes de marche tant qu'il encaisse.
+            } else if ecart > reglage(1, FANTOME_RATTRAPAGE) || methode == 2 {
                 // Trop loin : telportation du joueur distant, obstacle
                 // infranchissable, ou on vient de le creer. On le repose
                 // d'un coup, sinon il traverserait la ville a pied.
@@ -4177,7 +5075,7 @@ fn fantome_tick(
                 // La tache en cours visait l'ancien endroit : on la jette.
                 FANTOME_TACHE_IMAGE.store(0, Relaxed);
                 FANTOME_MARCHE.store(false, Relaxed);
-            } else if marche {
+            } else if marche && !pvp {
                 // **Il marche.** On renouvelle la consigne trois fois par
                 // seconde : assez souvent pour qu'il suive de pres, assez
                 // rarement pour ne pas hacher l'animation (redonner une
@@ -4236,6 +5134,11 @@ fn fantome_tick(
                     let partie = unsafe { c.run(base, TASK_GO_STRAIGHT_TO_COORD) };
                     FANTOME_TACHE_PARTIE.store(partie, Relaxed);
                 }
+            } else if pvp {
+                // **Il se bat.** Ne plus le recoller a sa place ni le
+                // tourner : ca annulait chaque pas vers Billy et chaque
+                // visee. Le grand rattrapage plus haut le ramene quand meme
+                // s'il part vraiment trop loin.
             } else {
                 // **Il est arrete.** On coupe la tache une seule fois, puis
                 // on le pose pile a sa place et on le tourne comme lui.
@@ -4359,6 +5262,286 @@ const ESSAI_LE_FANTOME: u64 = 0xFFFF_0001;
 const ESSAI_LE_JOUEUR: u64 = 0xFFFF_0002;
 
 /// Appelle la fonction demandee depuis le VPS, une fois, puis oublie.
+// ======================================================================
+// **LES TENUES** (10/12/2026). Mettre n'importe quel habit du catalogue,
+// et que ça se VOIE (la garde-robe par l'inventaire ne rafraichit pas).
+//
+// Trouvé en jeu avec Billy, pas à pas (journal carte-victory du 10/12) :
+//  1. B = OUTFIT_CREATE ; OUTFIT_CAPTURE_PED(joueur, B) : copie de ce qu'il porte.
+//  2. Dans B : OUTFIT_REMOVE_ITEM(ancien) puis OUTFIT_ADD_ITEM(code | variante << 32).
+//     La variante est joaat("base") = 0x44E21C90 pour presque tout ; une
+//     mauvaise variante fait juste rendre 0 a ADD_ITEM (sans danger).
+//  3. C = OUTFIT_CREATE ; 0xA490361132B4E30A(C, liste1 = [B], liste2 vide, 1, 0, 0)
+//     construit C a partir de B et prepare son « ticket ».
+//  4. Quelques images plus tard, le ticket (12 octets) est dans la table
+//     des tenues ; PED_APPLY_OUTFIT_REQUEST(joueur, ticket, 1) l'enfile.
+// PIEGES : une 2e liste de 0xA490 avec une variante 0 = PLANTAGE ;
+// une tenue SANS bas (pantalon retiré, rien a la place) = PLANTAGE ;
+// PED_STRIP_ITEM sur un pantalon = PLANTAGE. On remplace, on n'enleve pas.
+// ======================================================================
+const TENUE_CREER: usize = 0x3E8_F4A0;
+const TENUE_CAPTURER: usize = 0x3E8_3710;
+const TENUE_RETIRER: usize = 0x3E8_F0B0;
+const TENUE_AJOUTER: usize = 0x3E8_2810;
+const TENUE_PREPARER: usize = 0x3E8_41C0;
+const TENUE_APPLIQUER: usize = 0x3E8_2A30;
+const TENUE_LIBERER: usize = 0x3E8_EE50;
+/// La table des tenues : compte (dword) a +4, entrees de 0x80 a +8.
+const TENUE_TABLE: usize = 0x78A_34D0;
+const VARIANTE_BASE: u64 = 0x44E2_1C90;
+
+/// Ce que le perso porte, pour BillyCheat : `[0]` le nombre, puis
+/// `code | variante << 32` par article. Mis a jour apres chaque changement.
+pub static TENUE_PORTEE: [AtomicU64; 161] = {
+    const Z: AtomicU64 = AtomicU64::new(0);
+    [Z; 161]
+};
+static TENUE_B: AtomicU64 = AtomicU64::new(0);
+static TENUE_C: AtomicU64 = AtomicU64::new(0);
+static TENUE_IMAGES: AtomicU64 = AtomicU64::new(0);
+/// 0 rien, 1 attend le ticket, 2 applique : attend pour relire et liberer.
+static TENUE_PHASE: AtomicU64 = AtomicU64::new(0);
+/// 10/12 : habits à retirer EN PLUS au prochain changement (pièces que la
+/// nouvelle recouvre). Remis à vide après chaque changement.
+static TENUE_AUSSI: [AtomicU32; 12] = [const { AtomicU32::new(0) }; 12];
+/// 10/12 : images vues par tenue_tick depuis le chargement du mod. Un
+/// changement d'habit pendant le chargement du jeu l'a fait planter.
+static TENUE_VU: AtomicU64 = AtomicU64::new(0);
+/// 10/12 : le dernier changement a été refusé par le jeu (ok=false) : on ne
+/// relance pas par-dessus un état douteux (un 2e essai a planté le jeu).
+static TENUE_REFUS: AtomicBool = AtomicBool::new(false);
+
+fn tenue_aussi(arg: u64) -> bool {
+    for x in [arg as u32, (arg >> 32) as u32] {
+        if x == 0 {
+            continue;
+        }
+        if let Some(c) = TENUE_AUSSI.iter().find(|c| c.load(Relaxed) == 0 || c.load(Relaxed) == x) {
+            c.store(x, Relaxed);
+        }
+    }
+    true
+}
+static TENUE_LISTE1: [AtomicU64; 8] = {
+    const Z: AtomicU64 = AtomicU64::new(0);
+    [Z; 8]
+};
+static TENUE_LISTE2: [AtomicU64; 8] = {
+    const Z: AtomicU64 = AtomicU64::new(0);
+    [Z; 8]
+};
+
+/// L'entrée de la table des tenues pour cet id, si elle est vivante.
+fn tenue_entree(base: usize, id: u32) -> Option<usize> {
+    let idx = (id & 0xFFFF) as usize;
+    let table = base.wrapping_add(TENUE_TABLE);
+    // SAFETY: table globale de l'exe, lue sur le fil de script.
+    let n = unsafe { std::ptr::read_volatile((table + 4) as *const u32) } as usize;
+    if idx >= n {
+        return None;
+    }
+    let e = table + 8 + idx * 0x80;
+    let generation = unsafe { std::ptr::read_volatile((e + 0x78) as *const u16) };
+    (u32::from(generation) == id >> 16).then_some(e)
+}
+
+/// Les articles d'une tenue : `(code, variante)`.
+fn tenue_articles(base: usize, id: u32) -> Vec<(u32, u32)> {
+    let Some(e) = tenue_entree(base, id) else { return Vec::new() };
+    // SAFETY: champs relevés dans le code du jeu (ajout 0x141d8e120).
+    let n = unsafe { std::ptr::read_volatile((e + 0x4c) as *const u32) } as usize;
+    let p = unsafe { std::ptr::read_volatile((e + 0x50) as *const usize) };
+    if n == 0 || n > 400 || p < 0x10000 {
+        return Vec::new();
+    }
+    (0..n)
+        .map(|i| unsafe {
+            (
+                std::ptr::read_volatile((p + i * 8) as *const u32),
+                std::ptr::read_volatile((p + i * 8 + 4) as *const u32),
+            )
+        })
+        .collect()
+}
+
+fn tenue_publier(articles: &[(u32, u32)]) {
+    let n = articles.len().min(TENUE_PORTEE.len() - 1);
+    for (i, (c, v)) in articles.iter().take(n).enumerate() {
+        TENUE_PORTEE[1 + i].store(u64::from(*c) | (u64::from(*v) << 32), Relaxed);
+    }
+    TENUE_PORTEE[0].store(n as u64, Relaxed);
+}
+
+fn tenue_creer(base: usize) -> Option<u32> {
+    let mut c = Call::new();
+    // SAFETY: fil de script ; OUTFIT_CREATE ne prend rien.
+    let ok = unsafe { c.run(base, TENUE_CREER) };
+    let id = c.as_cell() as u32;
+    (ok && id != 0 && id & 0xFFFF != 0xFFFF).then_some(id)
+}
+
+fn tenue_liberer(base: usize, id: u64) {
+    if id == 0 {
+        return;
+    }
+    let mut c = Call::new();
+    c.cell(id);
+    // SAFETY: fil de script ; un id de tenue a nous.
+    unsafe { c.run(base, TENUE_LIBERER) };
+}
+
+/// Une copie de ce que porte le joueur.
+fn tenue_capturer(base: usize, ped: [u64; 2]) -> Option<u32> {
+    let b = tenue_creer(base)?;
+    let mut c = Call::new();
+    c.entity(ped).cell(u64::from(b));
+    // SAFETY: fil de script ; [ped (2 cellules), tenue].
+    let ok = unsafe { c.run(base, TENUE_CAPTURER) } && c.as_int() != 0;
+    if !ok {
+        tenue_liberer(base, u64::from(b));
+        return None;
+    }
+    Some(b)
+}
+
+fn tenue_lire(base: usize, ped: [u64; 2]) -> bool {
+    let Some(b) = tenue_capturer(base, ped) else { return false };
+    let a = tenue_articles(base, b);
+    tenue_publier(&a);
+    tenue_liberer(base, u64::from(b));
+    tracing::info!(articles = a.len(), "tenue : lue");
+    true
+}
+
+/// Remplacer `ancien` par `code` (ancien 0 : ajouter), ou enlever `code`.
+fn tenue_changer(base: usize, ped: [u64; 2], ancien: u32, code: u32, enlever: bool) -> bool {
+    if TENUE_PHASE.load(Relaxed) != 0 {
+        tracing::warn!("tenue : un changement est deja en cours");
+        return false;
+    }
+    let aussi: Vec<u32> = TENUE_AUSSI.iter().map(|c| c.swap(0, Relaxed)).filter(|&x| x != 0).collect();
+    if TENUE_VU.load(Relaxed) < 1800 {
+        tracing::warn!("tenue : le jeu vient de charger, j'attends 30 s avant de changer d'habit");
+        return false;
+    }
+    if TENUE_REFUS.swap(false, Relaxed) {
+        tracing::warn!("tenue : le dernier changement a ete refuse, je recharge d'abord ce qui est porte");
+        return tenue_lire(base, ped);
+    }
+    let Some(b) = tenue_capturer(base, ped) else {
+        tracing::warn!("tenue : copie impossible");
+        return false;
+    };
+    let fini = |raison: &str| {
+        tenue_liberer(base, u64::from(b));
+        tracing::warn!(code = format_args!("{code:#x}"), raison, "tenue : abandon");
+        false
+    };
+    let retirer = |x: u32| {
+        let mut c = Call::new();
+        c.cell(u64::from(b)).cell(u64::from(x));
+        // SAFETY: fil de script ; [tenue, code].
+        unsafe { c.run(base, TENUE_RETIRER) && c.as_int() != 0 }
+    };
+    if enlever {
+        if !retirer(code) {
+            return fini("pas porte");
+        }
+    } else {
+        if ancien != 0 && ancien != code {
+            retirer(ancien);
+        }
+        for &x in &aussi {
+            if x != code {
+                retirer(x);
+            }
+        }
+        retirer(code);
+        let mut c = Call::new();
+        c.cell(u64::from(b)).cell(u64::from(code) | (VARIANTE_BASE << 32));
+        // SAFETY: fil de script ; [tenue, code | variante << 32].
+        let ok = unsafe { c.run(base, TENUE_AJOUTER) } && c.as_int() != 0;
+        if !ok {
+            return fini("le jeu refuse l'article (variante ?)");
+        }
+    }
+    let Some(cc) = tenue_creer(base) else { return fini("pas de 2e tenue") };
+    // Liste 1 = [B] : compte a +8, pas a +0x10, ids a +0x28. Liste 2 vide.
+    for x in TENUE_LISTE1.iter().chain(TENUE_LISTE2.iter()) {
+        x.store(0, Relaxed);
+    }
+    TENUE_LISTE1[1].store(1, Relaxed);
+    TENUE_LISTE1[2].store(4, Relaxed);
+    TENUE_LISTE1[5].store(u64::from(b), Relaxed);
+    let mut c = Call::new();
+    c.cell(u64::from(cc))
+        .cell(TENUE_LISTE1.as_ptr() as u64)
+        .cell(TENUE_LISTE2.as_ptr() as u64)
+        .flag(true)
+        .cell(0)
+        .cell(0);
+    // SAFETY: fil de script ; signature lue dans le handler 0x3E841C0.
+    unsafe { c.run(base, TENUE_PREPARER) };
+    TENUE_B.store(u64::from(b), Relaxed);
+    TENUE_C.store(u64::from(cc), Relaxed);
+    TENUE_IMAGES.store(0, Relaxed);
+    TENUE_PHASE.store(1, Relaxed);
+    tracing::info!(code = format_args!("{code:#x}"), ancien = format_args!("{ancien:#x}"), enlever, "tenue : preparee");
+    true
+}
+
+fn tenue_tick(base: usize, ped: [u64; 2]) {
+    TENUE_VU.fetch_add(1, Relaxed);
+    let phase = TENUE_PHASE.load(Relaxed);
+    if phase == 0 {
+        return;
+    }
+    let n = TENUE_IMAGES.fetch_add(1, Relaxed) + 1;
+    let cc = TENUE_C.load(Relaxed) as u32;
+    if phase == 1 {
+        // 10/12 : appliquer des l'image suivante a rendu ok=false puis le jeu
+        // a plante (T-shirt). A la main, on attendait 1 a 2 s : on attend 1 s.
+        if n < 60 {
+            return;
+        }
+        let Some(e) = tenue_entree(base, cc) else {
+            TENUE_PHASE.store(2, Relaxed);
+            return;
+        };
+        // SAFETY: entree vivante de la table des tenues.
+        let (f1, f2, q, d) = unsafe {
+            (
+                std::ptr::read_volatile((e + 0x7c) as *const u8),
+                std::ptr::read_volatile((e + 0x7d) as *const u8),
+                std::ptr::read_volatile(e as *const u64),
+                std::ptr::read_volatile((e + 8) as *const u32),
+            )
+        };
+        if f1 != 0 && f2 != 0 && q != 0 {
+            let mut c = Call::new();
+            c.entity(ped).cell(q).cell(u64::from(d)).flag(true);
+            // SAFETY: fil de script ; [ped (2), ticket qword, ticket dword, bool].
+            let ok = unsafe { c.run(base, TENUE_APPLIQUER) } && c.as_int() != 0;
+            tracing::info!(ok, images = n, q = format_args!("{q:#x}"), d = format_args!("{d:#x}"), "tenue : appliquee");
+            TENUE_REFUS.store(!ok, Relaxed);
+            TENUE_IMAGES.store(0, Relaxed);
+            TENUE_PHASE.store(2, Relaxed);
+        } else if n > 300 {
+            tracing::warn!("tenue : pas de ticket apres 300 images, abandon");
+            TENUE_IMAGES.store(0, Relaxed);
+            TENUE_PHASE.store(2, Relaxed);
+        }
+        return;
+    }
+    // Phase 2 : laisser le jeu habiller, puis relire et liberer nos copies.
+    if n >= 90 {
+        tenue_liberer(base, TENUE_B.swap(0, Relaxed));
+        tenue_liberer(base, TENUE_C.swap(0, Relaxed));
+        TENUE_PHASE.store(0, Relaxed);
+        tenue_lire(base, ped);
+    }
+}
+
 fn essai_tick(base: usize, moi: [u64; 2]) {
     let rva = ESSAI_RVA.swap(0, Relaxed);
     if rva == 0 {
@@ -4401,6 +5584,123 @@ fn essai_tick(base: usize, moi: [u64; 2]) {
 }
 
 /// Lance la fabrication du corps, de la même façon que la page PERSOS.
+/// **Le combat entre joueurs.** Billy, le 08/12/2026 : « pour l'instant on
+/// se voit mais on ne peut pas s'affronter ».
+///
+/// On ne calcule aucun degat et on n'ajoute rien au reseau. Le corps du
+/// joueur distant est un VRAI PNJ du jeu : il suffit de le rendre
+/// vulnerable, de l'armer et de le facher. A partir de la c'est le moteur
+/// qui tire les balles, place les impacts et enleve la vie, exactement
+/// comme pour un passant hostile. C'est gratuit, et c'est juste : on
+/// encaisse ce que le jeu decide, pas ce qu'un calcul maison invente.
+///
+/// La recette de l'hostilite est celle, deja verifiee en jeu, du coup de
+/// poing du compagnon : drapeau 33 puis groupe de relation.
+///
+/// Rend `true` quand le combat est en cours. L'appelant arrete alors de
+/// lui donner une consigne de marche : elle ecraserait le combat trois
+/// fois par seconde, et il ne tirerait jamais.
+fn fantome_pvp_tick(base: usize, moi: [u64; 2], corps: [u64; 2], image: i64) -> bool {
+    let veut = ui::MODMENU_FLAGS.load(Relaxed) & ui::FLAG_PVP != 0;
+    if !veut {
+        if PVP_PRET.load(Relaxed) { fantome_pvp_arreter(base, corps); }
+        return false;
+    }
+    if moi == [0, 0] { return false; }
+
+    if !PVP_PRET.load(Relaxed) {
+        // Sans ca les balles le traversent sans rien faire : a sa creation
+        // on l'avait rendu invincible et aveugle au monde, exactement pour
+        // qu'il ne se batte pas.
+        for (rva, valeur) in [
+            (SET_ENTITY_INVINCIBLE, false),
+            (SET_ENTITY_CAN_BE_DAMAGED, true),
+            (SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, false),
+        ] {
+            let mut c = Call::new();
+            c.entity(corps).flag(valeur);
+            // SAFETY: fil de script élu.
+            unsafe { c.run(base, rva) };
+        }
+        // On lui DONNE l'arme. Avant on faisait seulement « prends-la en
+        // main » : il ne l'avait pas, donc il restait les mains vides.
+        // Meme appel que pour equiper le compagnon (un PNJ cree, pas un
+        // personnage histoire : la native marche sur lui).
+        let mut c = Call::new();
+        c.entity(corps).cell(PVP_ARME).int(250);
+        // SAFETY: fil de script élu.
+        let donnee = unsafe { c.run(base, GIVE_WEAPON_COLLECTION_TO_PED) };
+        let mut c = Call::new();
+        c.entity(corps).cell(PVP_ARME).int(0).flag(false);
+        // SAFETY: idem.
+        let possede = unsafe { c.run(base, HAS_PED_GOT_WEAPON) } && c.as_int() != 0;
+        tracing::info!(donnee, possede, "pvp : arme donnee au joueur distant");
+        let mut c = Call::new();
+        c.entity(corps).cell(PVP_ARME).flag(true).cell(0).flag(false).flag(false).cell(0);
+        // SAFETY: idem ; meme forme d'appel que le coup du compagnon.
+        unsafe { c.run(base, SET_CURRENT_PED_WEAPON) };
+        // Un ennemi correct, pas un tireur d'elite : a 100 le combat
+        // durerait trois secondes.
+        let mut c = Call::new();
+        c.entity(corps).int(45);
+        // SAFETY: idem.
+        unsafe { c.run(base, SET_PED_ACCURACY) };
+        let mut c = Call::new();
+        c.entity(corps).int(33).flag(true);
+        // SAFETY: idem.
+        unsafe { c.run(base, SET_PED_CONFIG_FLAG) };
+        let mut c = Call::new();
+        c.entity(corps).cell(u64::from(HATES_PLAYER_GROUP));
+        // SAFETY: idem.
+        unsafe { c.run(base, SET_PED_RELATIONSHIP_GROUP_HASH) };
+        PVP_PRET.store(true, Relaxed);
+        PVP_PROCHAINE.store(0, Relaxed);
+        tracing::info!("pvp : le joueur distant est arme et hostile");
+    }
+
+    // La consigne de combat s'epuise. On la renouvelle toutes les deux
+    // secondes : assez pour qu'il reste accroche, assez rarement pour ne
+    // pas hacher son animation de tir.
+    if image >= PVP_PROCHAINE.load(Relaxed) {
+        PVP_PROCHAINE.store(image + 120, Relaxed);
+        let mut c = Call::new();
+        c.entity(corps).entity(moi).cell(0).int(0).int(0).int(0);
+        // SAFETY: fil de script élu ; meme appel que le compagnon.
+        let ok = unsafe { c.run(base, TASK_COMBAT_PED) };
+        tracing::debug!(ok, "pvp : consigne de combat donnee");
+    }
+    true
+}
+
+/// Rend au corps distant son etat paisible : invincible, aveugle au monde,
+/// sans tache. Appele quand Billy eteint l'option, et quand le corps part.
+fn fantome_pvp_arreter(base: usize, corps: [u64; 2]) {
+    PVP_PRET.store(false, Relaxed);
+    FANTOME_SANTE.store(0, Relaxed);
+    FANTOME_FRAPPE_MS.store(0, Relaxed);
+    PVP_PROCHAINE.store(0, Relaxed);
+    if corps == [0, 0] { return; }
+    let mut c = Call::new();
+    c.entity(corps).flag(false).flag(false);
+    // SAFETY: fil de script élu.
+    unsafe { c.run(base, CLEAR_PED_TASKS) };
+    for (rva, valeur) in [
+        (SET_ENTITY_INVINCIBLE, true),
+        (SET_ENTITY_CAN_BE_DAMAGED, false),
+        (SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, true),
+    ] {
+        let mut c = Call::new();
+        c.entity(corps).flag(valeur);
+        // SAFETY: idem.
+        unsafe { c.run(base, rva) };
+    }
+    let mut c = Call::new();
+    c.entity(corps).int(33).flag(false);
+    // SAFETY: idem.
+    unsafe { c.run(base, SET_PED_CONFIG_FLAG) };
+    tracing::info!("pvp : le joueur distant redevient paisible");
+}
+
 fn fantome_creer(base: usize, moi: [u64; 2], ou: multiplayer::Peer) {
     if moi == [0, 0] {
         return;
@@ -4742,6 +6042,12 @@ fn fantome_ranger(base: usize) {
     FANTOME_MARCHE.store(false, Relaxed);
     FANTOME_DERNIER_MOUVEMENT.store(0, Relaxed);
     FANTOME_VITESSE.store(0, Relaxed);
+    // Le corps part : l'etat du combat ne vaut plus rien. Sans ca, le
+    // prochain corps serait cru deja arme, et resterait invincible.
+    PVP_PRET.store(false, Relaxed);
+    FANTOME_SANTE.store(0, Relaxed);
+    FANTOME_FRAPPE_MS.store(0, Relaxed);
+    PVP_PROCHAINE.store(0, Relaxed);
     if corps == [0, 0] {
         return;
     }
@@ -4803,3 +6109,530 @@ fn fantome_retirer_blip(base: usize) {
     // SAFETY: fil de script élu ; pointeur local valide.
     unsafe { c.run(base, REMOVE_BLIP) };
 }
+
+// ===========================================================================
+// 11/12 HABITS PAR METAPED — la méthode de Kerosene (MIT, (c) ACDevkit et
+// contributeurs), portée en Rust. Plan : /var/lib/gta6-savoir/10-communaute/plan-metaped.md
+//
+// Avant, on fabriquait une « tenue complète » (OUTFIT_*) et on la posait d'un
+// coup : le jeu AJOUTAIT les pièces à côté de l'existant (deux bas, une
+// combinaison par-dessus une veste) sans que rien soit chargé => plantages.
+// Maintenant, pour UNE pièce : clé du jeu -> on attend qu'elle soit chargée ->
+// on retire les catégories qu'elle remplace (jamais le corps) -> on la pose ->
+// on attend que le look se calme -> on retire ce qui reste en double.
+// ===========================================================================
+
+const MP_RESOLVE: usize = 0x0526_E340;
+const MP_GETMETA: usize = 0x00FE_83B0;
+const MP_REMCATS: usize = 0x027A_B720;
+const MP_CLE: usize = 0x01A6_7930;
+const MP_RESIDENT: usize = 0x019E_4DD0;
+const MP_DEMANDER: usize = 0x007A_0E80;
+const MP_RETIRER_ITEM: usize = 0x019E_50C0;
+/// `_0x33E80177B03DA5B6` : poser une pièce [ped(2), clé lo, clé hi, bool].
+const MP_POSER: usize = 0x3E8_2A30;
+
+const MP_SIGS: [(usize, &[u8]); 7] = [
+    (MP_RESOLVE, &[0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8]),
+    (MP_GETMETA, &[0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00]),
+    (MP_REMCATS, &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x85, 0xC9, 0x74, 0x48, 0x83, 0x7A, 0x08, 0x00, 0x48, 0x89, 0xD7, 0x74, 0x3F, 0x8B, 0xA9, 0x9C, 0x00, 0x00, 0x00]),
+    (MP_CLE, &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x44, 0x89, 0xC0, 0x44, 0x89, 0xC5, 0x89, 0x11, 0x44, 0x89, 0x49, 0x04, 0x66, 0xC7, 0x41, 0x09]),
+    (MP_RESIDENT, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0x48, 0x8D, 0x7C, 0x24, 0x20, 0x48, 0x89, 0xF9, 0x48, 0x89, 0xF2, 0xE8]),
+    (MP_DEMANDER, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x78, 0x4C, 0x89, 0xC8, 0x4C, 0x8B, 0x8C, 0x24, 0xB8, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCF, 0x48, 0x8B, 0x8C, 0x24, 0xB0, 0x00, 0x00, 0x00]),
+    (MP_RETIRER_ITEM, &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x44, 0x89, 0xC3, 0x89, 0xD6, 0x89, 0xCD, 0xE8]),
+];
+
+/// 0 = pas vérifié, 1 = bon, 2 = mauvais (module coupé pour la session).
+static MP_OK: AtomicU32 = AtomicU32::new(0);
+
+/// Une adresse lisible, vérifiée par VirtualQuery (pas seulement « plausible ») :
+/// un défaut de page dans le jeu n'est PAS attrapé par catch_unwind.
+fn mp_lisible(at: usize, n: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    if at < 0x1_0000 || (at >> 47) != 0 {
+        return false;
+    }
+    // SAFETY: VirtualQuery ne lit pas l'adresse, il interroge le système.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let r = unsafe { VirtualQuery(at as *const _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if r == 0 || m.State != MEM_COMMIT || (m.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 || m.Protect == 0 {
+        return false;
+    }
+    at + n <= m.BaseAddress as usize + m.RegionSize
+}
+fn mp_u32(at: usize) -> Option<u32> {
+    // SAFETY: lisible d'après VirtualQuery.
+    mp_lisible(at, 4).then(|| unsafe { (at as *const u32).read_unaligned() })
+}
+fn mp_u64(at: usize) -> Option<u64> {
+    // SAFETY: lisible d'après VirtualQuery.
+    mp_lisible(at, 8).then(|| unsafe { (at as *const u64).read_unaligned() })
+}
+
+/// Le build exact (horodatage + taille) et les 7 routines, octet par octet.
+fn mp_pret(base: usize) -> bool {
+    match MP_OK.load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    let pe = mp_u32(base + 0x3C).map(|o| base + o as usize);
+    let ok_pe = pe.is_some_and(|pe| mp_u32(pe + 8) == Some(1_794_606_036) && mp_u32(pe + 0x18 + 0x38) == Some(0x0B06_D000));
+    let ok_sig = MP_SIGS.iter().all(|(rva, sig)| {
+        let at = base + rva;
+        // SAFETY: lisible d'après VirtualQuery.
+        mp_lisible(at, sig.len()) && unsafe { std::slice::from_raw_parts(at as *const u8, sig.len()) } == *sig
+    });
+    let ok = ok_pe && ok_sig;
+    MP_OK.store(if ok { 1 } else { 2 }, Relaxed);
+    tracing::info!(ok, ok_pe, ok_sig, "habits metaped : verification du build");
+    ok
+}
+
+#[repr(C, align(16))]
+struct Mp16([u8; 16]);
+#[repr(C, align(16))]
+#[derive(Default)]
+struct MpDelegue {
+    ctx: u64,
+    invoke: u64,
+    copy: u64,
+    destroy: u64,
+}
+#[repr(C)]
+struct MpTranche {
+    cats: *const u32,
+    n: u32,
+    reserve: u32,
+}
+
+/// CPed*, poignée ECS et MetaPed du ped, relus à chaque fois.
+fn mp_ped(base: usize, ped: [u64; 2]) -> Option<(usize, u32, usize)> {
+    #[repr(C, align(16))]
+    struct Ref([u64; 2]);
+    let r = Ref(ped);
+    // SAFETY: fil de script ; signature vérifiée (mp_pret).
+    let cped = unsafe {
+        let f: extern "system" fn(*const u64) -> u64 = std::mem::transmute(base + MP_RESOLVE);
+        f(r.0.as_ptr())
+    } as usize;
+    let ecs = mp_u32(cped.checked_add(0x9C)?)?;
+    if ecs == 0 {
+        return None;
+    }
+    // SAFETY: idem.
+    let meta = unsafe {
+        let f: extern "system" fn(u32) -> u64 = std::mem::transmute(base + MP_GETMETA);
+        f(ecs)
+    } as usize;
+    (meta != 0 && mp_lisible(meta, 0x170)).then_some((cped, ecs, meta))
+}
+
+/// Au moins une pièce de look lisible (s'arrête à la première).
+fn mp_a_un_look(meta: usize) -> bool {
+    let Some(n) = mp_u32(meta + 0x160) else { return false };
+    if n == 0 || n > 512 { return false; }
+    for i in 0..n as usize {
+        let Some(bloc) = mp_u64(meta + 0x168 + (i / 3) * 8) else { return false };
+        let Some(def) = mp_u64(bloc as usize + (i % 3) * 0x28) else { return false };
+        if def != 0 { return mp_u32(def as usize + 0x50).is_some(); }
+    }
+    false
+}
+
+/// Les pièces du look : (catégorie, item).
+fn mp_pieces(meta: usize) -> Option<Vec<(u32, u32)>> {
+    let n = mp_u32(meta + 0x160)?;
+    if n > 512 {
+        return None;
+    }
+    let mut v = Vec::with_capacity(n as usize);
+    for i in 0..n as usize {
+        let bloc = mp_u64(meta + 0x168 + (i / 3) * 8)? as usize;
+        let entree = bloc + (i % 3) * 0x28;
+        let def = mp_u64(entree)? as usize;
+        if def == 0 {
+            continue;
+        }
+        v.push((mp_u32(def + 0x54)?, mp_u32(def + 0x50)?));
+    }
+    Some(v)
+}
+
+fn mp_genre(cped: usize) -> Option<u32> {
+    let mi = mp_u64(cped + 0x20)? as usize;
+    let h = mp_u32(mi + 0x264)?;
+    Some(u32::from(h != 0 && h != 0xF6A7_0676))
+}
+
+/// Corps, tête, cheveux, peau, maquillage : on n'y touche JAMAIS.
+const MP_CORPS: [u32; 27] = [
+    0x34596CE1, 0x4E347DC1, 0xB094E700, 0x6EDE472E, 0x05DCC7A8, 0x121D2B2B, 0x3817131D, 0x44925BFD, 0xAC82AD6B,
+    0x378AD10C, 0xEA24B45E, 0x96EDAE5C, 0xDE72533B, 0xF87BA513, 0xB7F3ECA1, 0x38B84C7D, 0x864B03AE, 0x44D2709F,
+    0x2B7F9BC8, 0x7C50AD43, 0xBC5D1108, 0x83A664E7, 0xBB5A1E47, 0x83BC550A, 0x9F7CE58F, 0x8CBFFD53, 0x424F80A0,
+];
+/// Les objets « corps » du catalogue (Male / Female).
+const MP_ITEMS_CORPS: [u32; 2] = [0x28B9_713F, 0xF318_83A7];
+
+const MP_HAUTS: [u32; 15] = [
+    0xB7174333, 0x2530336D, 0x1D36A415, 0x3F50F104, 0xCDC8E407, 0xC18815D6, 0x1B3E549C, 0xD0C4E8D3, 0xC4F25EB5,
+    0x690FFEE0, 0x2CAA4535, 0x332E92D8, 0x70D4BE6A, 0x0818A780, 0x7C3C43E7,
+];
+const MP_BAS: [u32; 12] = [
+    0x1D4C528A, 0xC9A23663, 0xAED56539, 0x917311A8, 0x49C12CE0, 0xF5D208E9, 0xA0E3AB7F, 0xDAB87ACE, 0xFC364CF7,
+    0xF6D4976D, 0xF9DC7A39, 0xC97D976A,
+];
+const MP_VESTES: [u32; 12] = [
+    0xB82D0DBA, 0xAD664D61, 0x53D302D9, 0xE06D30CE, 0xECE2D351, 0x9DEBFCC2, 0x485EE834, 0x52B16A2E, 0x995B4F19,
+    0xAC641C9A, 0x69BE105F, 0x58FED40C,
+];
+const MP_UNE_PIECE: [u32; 12] = [
+    0x1FA32872, 0x12E116B2, 0xDBF778A1, 0xB26E035D, 0x156C4292, 0x8BE5B104, 0xE067789F, 0xF6DA9DB6, 0x98647411,
+    0x596DBAB8, 0x9C8E8332, 0xA5314752,
+];
+
+/// Catégories à retirer AVANT de poser une pièce de cette famille (familles 0-30
+/// du catalogue = kCats de Kerosene). Les pièces uniques (body, robe,
+/// combinaison, tenue) retirent aussi hauts et bas : c'était notre crash.
+/// 11/12 : TOUT ENLEVER (famille 9) doit aussi prendre les maillots (6 = haut de
+/// bikini, 13 = bas) et les vestes : sur Mandy, le haut de bikini restait.
+/// Pour une autre famille (clic sur un habit porté), seulement sa famille.
+fn mp_cats_tout_enlever(f: u32) -> Vec<u32> {
+    if f != 9 {
+        return mp_cats_famille(f);
+    }
+    let mut v = mp_cats_famille(29);
+    for g in [6, 13] {
+        for c in mp_cats_famille(g) {
+            if !v.contains(&c) {
+                v.push(c);
+            }
+        }
+    }
+    v
+}
+
+fn mp_cats_famille(f: u32) -> Vec<u32> {
+    let c: &[&[u32]] = match f {
+        0 => &[&MP_HAUTS[0..6]],
+        1 => &[&MP_HAUTS[6..9]],
+        2 => &[&MP_HAUTS[9..12]],
+        3 => &[&MP_HAUTS[9..15]],
+        4 => &[&MP_VESTES[0..6]],
+        5 => &[&MP_VESTES[6..12]],
+        6 => &[&[0xA997270C, 0x05028601, 0xF8B760F6]],
+        7 | 8 | 9 => &[&MP_HAUTS, &MP_BAS, &MP_UNE_PIECE],
+        29 => &[&MP_HAUTS, &MP_BAS, &MP_UNE_PIECE, &MP_VESTES],
+        10 | 14 => &[&MP_BAS[0..3], &MP_BAS[9..12]],
+        11 => &[&MP_BAS[3..6], &MP_BAS[9..12]],
+        12 => &[&MP_BAS[6..9]],
+        13 => &[&[0x768BC00A, 0x3E3E663E, 0xC78A7E1B]],
+        15 => &[&[0xD7C6BADD, 0xC694E875, 0xF861E7CA, 0x777EC6EF, 0x2393DFC8, 0xABDEF141]],
+        16 => &[&[0x7B420F92, 0x0F8C1911, 0x6034E61E]],
+        17 => &[&[0x9925C067, 0x1D79B81C, 0xF9C3EB12]],
+        18 => &[&[0x119F1244, 0xFC12C26E, 0x6AA98185]],
+        19 => &[&[0x7505EF42, 0xAD29236E, 0xD06BD5B2, 0xB8F8D0AE, 0x2406AF37, 0x5519B61A]],
+        20 => &[&[0xD49A5421, 0xBE054C73, 0x1C1DD8CE, 0x7A4CDFC3, 0xBD36AE49, 0x3599A872]],
+        21 => &[&[0xBCC9A791, 0xC721C2AB, 0x29972BF5]],
+        22 => &[&[0x284F1925, 0xC9789984, 0x357638EA, 0x5FC29285, 0xFE75E818, 0xE55253E8]],
+        23 => &[&[0x7FE84E9E, 0xFA35111F, 0x5B72184A]],
+        24 => &[&[0xE42FA6F7, 0xA268ACAA, 0x0CA89E78]],
+        25 => &[&[0x7939AA29, 0x804BC50D, 0x7B434C9A]],
+        26 => &[&[0xEABE0032, 0xBF41715D, 0x8947A41C]],
+        28 => &[&[0xF8BB65BE, 0xD61925EE, 0x67C09EC8, 0x23858DCE, 0xDF42DDF8, 0x12805080, 0x8E88BCDE, 0xF31023B4, 0xD8814344]],
+        _ => &[],
+    };
+    c.iter().flat_map(|s| s.iter().copied()).filter(|x| !MP_CORPS.contains(x)).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum MpEtape {
+    Charge,
+    Retire,
+    Pose,
+    Calme,
+    Nettoie,
+    CalmeFin,
+}
+
+struct MpTache {
+    enlever: bool,
+    item: u32,
+    ped: [u64; 2],
+    cle: Mp16,
+    cats: Vec<u32>,
+    etape: MpEtape,
+    debut: std::time::Instant,
+    depuis: std::time::Instant,
+    demande: Option<std::time::Instant>,
+    attente: u32,
+    avant: Vec<(u32, u32)>,
+    dernier: Vec<(u32, u32)>,
+    change: bool,
+}
+
+/// Ordre 53 avec cet « habit » = tout retirer (hauts, bas, une-pièces) sans rien poser.
+const MP_TOUT_ENLEVER: u32 = 0xFFFF_FFFF;
+
+static MP_TACHE: std::sync::Mutex<Option<MpTache>> = std::sync::Mutex::new(None);
+static MP_EN_JEU_DEPUIS: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn mp_publier(pieces: &[(u32, u32)]) {
+    let v: Vec<(u32, u32)> = pieces.iter().filter(|(c, i)| *i != 0 && !MP_CORPS.contains(c)).map(|(_, i)| (*i, VARIANTE_BASE as u32)).collect();
+    tenue_publier(&v);
+}
+
+/// Relire ce que porte le joueur (ordre 55) par la liste MetaPed.
+fn mp_lire(base: usize, ped: [u64; 2]) -> bool {
+    if !mp_pret(base) {
+        return false;
+    }
+    let Some((_, _, meta)) = mp_ped(base, ped) else { return false };
+    let Some(p) = mp_pieces(meta) else { return false };
+    mp_publier(&p);
+    tracing::info!(pieces = p.len(), "habits metaped : lus");
+    true
+}
+
+/// Ordre 53 (mettre : arg = item | (famille+1) << 32) ou 54 (enlever : arg = item).
+fn mp_changer(base: usize, ped: [u64; 2], arg: u64, enlever: bool) -> bool {
+    if !mp_pret(base) {
+        tracing::warn!("habits metaped : build inconnu, je ne touche a rien");
+        return false;
+    }
+    let item = arg as u32;
+    let famille = ((arg >> 32) as u32).checked_sub(1).filter(|&f| f <= 30);
+    let mut t = MP_TACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if t.is_some() {
+        tracing::warn!("habits metaped : un changement est deja en cours");
+        return false;
+    }
+    let en_jeu = MP_EN_JEU_DEPUIS.lock().unwrap_or_else(|e| e.into_inner()).map(|d| d.elapsed().as_secs()).unwrap_or(0);
+    if en_jeu < 30 {
+        tracing::warn!(en_jeu, "habits metaped : le jeu vient de charger, j'attends 30 s");
+        return false;
+    }
+    if item == 0 || (enlever && MP_ITEMS_CORPS.contains(&item)) {
+        return false;
+    }
+    let Some((cped, _, meta)) = mp_ped(base, ped) else {
+        tracing::warn!("habits metaped : pas de look pour ce perso");
+        return false;
+    };
+    let Some(avant) = mp_pieces(meta) else { return false };
+    let mut cle = Mp16([0; 16]);
+    // 11/12 : TOUT ENLEVER sans rien poser. Sur Jason, poser la combinaison
+    // après le retrait ne s'affichait pas (d'où le « tout enlever ») ; sur
+    // Lucia elle s'affiche. On retire donc seulement, sans pose.
+    let seul_retirer = !enlever && item == MP_TOUT_ENLEVER;
+    if !enlever && !seul_retirer {
+        let Some(g) = mp_genre(cped) else { return false };
+        // SAFETY: fil de script ; tampon 16 aligné ; signature vérifiée.
+        unsafe {
+            let f: extern "system" fn(*mut u8, u32, u32, u32) -> *mut u8 = std::mem::transmute(base + MP_CLE);
+            f(cle.0.as_mut_ptr(), item, g, 0);
+        }
+        if u32::from_le_bytes([cle.0[0], cle.0[1], cle.0[2], cle.0[3]]) != item {
+            tracing::warn!(item = format_args!("{item:#x}"), genre = g, "habits metaped : pas de version de cet habit pour ce corps");
+            return false;
+        }
+        cle.0[10] = 0x0F;
+    }
+    let maintenant = std::time::Instant::now();
+    tracing::info!(item = format_args!("{item:#x}"), ?famille, enlever, pieces = avant.len(), "habits metaped : debut");
+    *t = Some(MpTache {
+        enlever,
+        item,
+        ped,
+        cle,
+        cats: if seul_retirer { mp_cats_tout_enlever(famille.unwrap_or(9)) } else { famille.map(mp_cats_famille).unwrap_or_default() },
+        etape: if enlever { MpEtape::Pose } else if seul_retirer { MpEtape::Retire } else { MpEtape::Charge },
+        debut: maintenant,
+        depuis: maintenant,
+        demande: None,
+        attente: 0,
+        dernier: avant.clone(),
+        avant,
+        change: false,
+    });
+    true
+}
+
+/// Appelé à chaque image du fil de script : avance d'un pas, sans jamais attendre.
+fn mp_tick(base: usize, ped: [u64; 2]) {
+    if !mp_pret(base) {
+        return;
+    }
+    // « En jeu » = le perso a un look lisible (pendant un chargement il n'en a pas).
+    // 11/12 : c'était 750 ms PAR SECONDE (≈40 ms par image, 27 → 15 FPS) :
+    // jusqu'à 512 pièces × 4 VirtualQuery à chaque image. Maintenant : une
+    // fois par seconde au plus quand aucun changement d'habit n'est en cours,
+    // et on s'arrête à la première pièce trouvée.
+    static MP_VU_CYC: AtomicU64 = AtomicU64::new(0);
+    static MP_VU_EN_JEU: AtomicBool = AtomicBool::new(false);
+    let tache = MP_TACHE.lock().map(|g| g.is_some()).unwrap_or(true);
+    let par_us = CYC_PAR_US.load(Relaxed).max(1);
+    let maintenant = cycles();
+    let en_jeu = if tache || maintenant.wrapping_sub(MP_VU_CYC.load(Relaxed)) / par_us >= 1_000_000 {
+        let e = mp_ped(base, ped).is_some_and(|(_, _, m)| mp_a_un_look(m));
+        MP_VU_CYC.store(maintenant, Relaxed);
+        MP_VU_EN_JEU.store(e, Relaxed);
+        e
+    } else {
+        MP_VU_EN_JEU.load(Relaxed)
+    };
+    {
+        let mut d = MP_EN_JEU_DEPUIS.lock().unwrap_or_else(|e| e.into_inner());
+        if !en_jeu {
+            *d = None;
+        } else if d.is_none() {
+            *d = Some(std::time::Instant::now());
+        }
+    }
+    let mut g = MP_TACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(t) = g.as_mut() else { return };
+    let fin = |g: &mut Option<MpTache>, raison: &str| {
+        tracing::info!(raison, "habits metaped : fin");
+        *g = None;
+    };
+    if !en_jeu || t.ped != ped || t.debut.elapsed().as_secs() > 20 {
+        return fin(&mut g, "perso change, chargement ou trop long");
+    }
+    let Some((cped, ecs, meta)) = mp_ped(base, ped) else { return fin(&mut g, "plus de look") };
+    match t.etape {
+        MpEtape::Charge => {
+            // SAFETY: fil de script ; clé construite par le jeu ; signature vérifiée.
+            let pret = unsafe {
+                let f: extern "system" fn(*const u8) -> u8 = std::mem::transmute(base + MP_RESIDENT);
+                f(t.cle.0.as_ptr()) != 0
+            };
+            if pret {
+                tracing::info!(ms = t.depuis.elapsed().as_millis() as u64, "habits metaped : charge");
+                t.etape = MpEtape::Retire;
+                t.attente = 0;
+                return;
+            }
+            if t.depuis.elapsed().as_secs_f32() > 6.0 {
+                return fin(&mut g, "habit pas charge en 6 s : rien retire");
+            }
+            if t.demande.is_none_or(|d| d.elapsed().as_secs_f32() >= 1.0) {
+                let mut out = Mp16([0; 16]);
+                #[repr(C, align(16))]
+                struct Pos([f32; 4]);
+                let pos = Pos([0.0; 4]);
+                let vide = [MpDelegue::default(), MpDelegue::default()];
+                // SAFETY: fil de script ; tampons alignés 16 vivants pendant l'appel.
+                unsafe {
+                    let f: extern "system" fn(*mut u8, *const u8, u32, *const f32, *const MpDelegue, *const MpDelegue) -> *mut u8 =
+                        std::mem::transmute(base + MP_DEMANDER);
+                    f(out.0.as_mut_ptr(), t.cle.0.as_ptr(), 0, pos.0.as_ptr(), &vide[0], &vide[1]);
+                }
+                if out.0[..12] != t.cle.0[..12] {
+                    return fin(&mut g, "le jeu refuse de charger cet habit");
+                }
+                t.demande = Some(std::time::Instant::now());
+            }
+        }
+        MpEtape::Retire => {
+            if t.attente == 0 && !t.cats.is_empty() {
+                let s = MpTranche { cats: t.cats.as_ptr(), n: t.cats.len() as u32, reserve: 0 };
+                tracing::info!(n = t.cats.len(), "habits metaped : retrait des categories remplacees");
+                // SAFETY: fil de script ; CPed vivant (relu) ; tranche valide pendant l'appel.
+                unsafe {
+                    let f: extern "system" fn(u64, *const MpTranche, *mut u8, u8) = std::mem::transmute(base + MP_REMCATS);
+                    f(cped as u64, &s, std::ptr::null_mut(), 0x1D);
+                }
+            }
+            t.attente += 1;
+            if t.cats.is_empty() || t.attente > 3 {
+                t.etape = MpEtape::Pose;
+            }
+        }
+        MpEtape::Pose => {
+            t.avant = mp_pieces(meta).unwrap_or_default();
+            if !t.enlever && t.item == MP_TOUT_ENLEVER {
+                tracing::info!("habits metaped : tout enleve, rien a poser");
+                t.dernier = t.avant.clone();
+                t.change = false;
+                t.attente = 0;
+                t.depuis = std::time::Instant::now();
+                t.etape = MpEtape::CalmeFin;
+                return;
+            }
+            if t.enlever {
+                tracing::info!(item = format_args!("{:#x}", t.item), "habits metaped : retrait");
+                // SAFETY: fil de script ; poignée ECS relue ; signature vérifiée.
+                unsafe {
+                    let f: extern "system" fn(u32, u32, u32) = std::mem::transmute(base + MP_RETIRER_ITEM);
+                    f(ecs, t.item, 0);
+                }
+            } else {
+                let lo = u64::from_le_bytes(t.cle.0[0..8].try_into().unwrap_or_default());
+                let hi = u32::from_le_bytes(t.cle.0[8..12].try_into().unwrap_or_default());
+                let mut c = Call::new();
+                c.entity(ped).cell(lo).cell(u64::from(hi)).flag(true);
+                // SAFETY: fil de script ; [ped (2), clé lo, clé hi, bool].
+                let ok = unsafe { c.run(base, MP_POSER) } && (c.as_cell() & 0xFF) != 0;
+                tracing::info!(ok, lo = format_args!("{lo:#x}"), hi = format_args!("{hi:#x}"), "habits metaped : pose");
+                if !ok {
+                    mp_publier(&t.avant);
+                    return fin(&mut g, "le jeu refuse la piece (on ne repose rien par-dessus)");
+                }
+            }
+            t.dernier = t.avant.clone();
+            t.change = false;
+            t.attente = 0;
+            t.depuis = std::time::Instant::now();
+            t.etape = MpEtape::Calme;
+        }
+        MpEtape::Calme | MpEtape::CalmeFin => {
+            if t.depuis.elapsed().as_millis() < 200 {
+                return;
+            }
+            t.depuis = std::time::Instant::now();
+            t.attente += 1;
+            let p = mp_pieces(meta).unwrap_or_default();
+            if p != t.avant {
+                t.change = true;
+            }
+            let stable = p == t.dernier;
+            t.dernier = p;
+            if (t.change && stable) || t.attente >= 15 {
+                if t.etape == MpEtape::Calme && !t.enlever {
+                    t.etape = MpEtape::Nettoie;
+                } else {
+                    mp_publier(&t.dernier);
+                    let r = if t.change { "termine" } else { "le jeu n'a rien change" };
+                    return fin(&mut g, r);
+                }
+            }
+        }
+        MpEtape::Nettoie => {
+            // Le jeu AJOUTE la pièce à côté : on retire ce qui reste dans ses catégories.
+            let p = mp_pieces(meta).unwrap_or_default();
+            let dans: Vec<u32> = p.iter().filter(|(_, i)| *i == t.item).map(|(c, _)| *c).collect();
+            let mut vus = Vec::new();
+            for &(c, i) in &p {
+                if i != 0 && i != t.item && dans.contains(&c) && !MP_CORPS.contains(&c) && !MP_ITEMS_CORPS.contains(&i) && !vus.contains(&i) {
+                    vus.push(i);
+                    tracing::info!(item = format_args!("{i:#x}"), cat = format_args!("{c:#x}"), "habits metaped : retrait du doublon");
+                    // SAFETY: fil de script ; poignée ECS relue.
+                    unsafe {
+                        let f: extern "system" fn(u32, u32, u32) = std::mem::transmute(base + MP_RETIRER_ITEM);
+                        f(ecs, i, 0);
+                    }
+                }
+            }
+            t.avant = p.clone();
+            t.dernier = p;
+            t.change = vus.is_empty();
+            t.attente = 0;
+            t.depuis = std::time::Instant::now();
+            t.etape = MpEtape::CalmeFin;
+        }
+    }
+}
+
+
+// 11/12/2026 : fonctions de Kerosene et VISE Menu (voir recettes.rs).
+include!("recettes.rs");
